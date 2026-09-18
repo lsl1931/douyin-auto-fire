@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -154,9 +155,16 @@ async def _own_nickname(state_path: Path) -> str | None:
     """打开抖音「我的主页」读取自己的昵称。读不到返回 None（不阻断流程）。"""
     from playwright.async_api import async_playwright
 
+    # 与 app/browser.py 一致地尊重 BROWSER_PATH：服务器上 Playwright 自带的浏览器未下载，
+    # 这里若忽略它就会因为找不到可执行文件而抛异常 -> 返回 None -> 去重检查静默失效。
+    launch_kwargs = {"headless": True}
+    browser_path = os.environ.get("BROWSER_PATH")
+    if browser_path:
+        launch_kwargs["executable_path"] = browser_path
+
     try:
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
+            browser = await pw.chromium.launch(**launch_kwargs)
             try:
                 context = await browser.new_context(
                     locale="zh-CN", storage_state=str(state_path)
