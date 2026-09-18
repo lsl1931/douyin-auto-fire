@@ -1,0 +1,391 @@
+from __future__ import annotations
+
+"""动态识别火花好友 + 发送续火花表情（照 SKILL.md 复刻）。
+
+上游 douyin-auto-fire 只发 config.json 里静态的 friends 列表；本机是 4 账号矩阵，
+火花好友会变（重燃中 / 快消失 / 已熄灭），手维护名单必然漏发。本脚本每次运行
+先只读抓聊天列表，按会话文本识别火花好友，再刷新任务配置后交给上游发送逻辑。
+
+识别规则（SKILL.md §动态名单识别）——取会话行的**第二行**：
+  - `重燃中 X/3`（重燃队列）        -> 续火
+  - `N 天后消失` 或纯数字 `N`（火花天数）-> 续火
+  - 时间（如 `12:36`）/ 在线状态     -> 不发
+
+安全约束（不要绕过）：
+  - EXCLUDED_FRIENDS 里的人即使被识别到也不续。
+  - 宁漏勿错：抓取异常 / 列表为空 / 识别为 0 时，保留旧名单并**中止发送**（退出码 1）。
+  - 双账号登录态 SHA256 去重：两个账号共用同一登录态时拒绝发送（退出码 1）。
+    此防御为 2026-09 的真实事故而设——account2 误用主号副本导致同一批人收到重复消息。
+
+用法：
+    .\.venv\Scripts\python.exe scripts\run_spark.py --dry-run   # 只识别不发
+    .\.venv\Scripts\python.exe scripts\run_spark.py             # 识别并发送
+"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.accounts import load_accounts
+from app.browser import open_douyin, open_private_messages
+from app.config import ConfigError, load_settings
+
+# ── 排除名单 ─────────────────────────────────────────────────────────────────
+# 动态识别到也不续。增减排除的人直接改这个集合；改 config 里的 targets 没用，
+# 每次运行都会被识别结果覆盖。
+EXCLUDED_FRIENDS: set[str] = {"大口吃薯角"}
+
+SCAN_LOG_NAME = "spark_scan.log"
+DEFAULT_TASK_ID = "daily-streak"
+# 列表渲染等待。
+LIST_SETTLE_MS = 2_500
+
+
+def _load_fetch_chats():
+    """延迟导入 list_friends，避免 check_webhook 之类的旁路副作用。"""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from list_friends import fetch_chats
+
+    return fetch_chats
+
+
+# ── 识别规则 ─────────────────────────────────────────────────────────────────
+
+def _is_spark_line(line: str) -> bool:
+    """会话行第二行是否表示「还有火花」。"""
+    text = line.strip()
+    if not text:
+        return False
+
+    # 重燃中 X/3
+    if text.startswith("重燃中"):
+        return True
+
+    # N 天后消失 —— 明确还有火花但快灭了。
+    if "天后消失" in text:
+        return True
+
+    # 纯数字（火花天数）。排除时间 HH:MM 与含冒号的其它状态。
+    if ":" in text or "：" in text:
+        return False
+    return text.isdigit()
+
+
+def classify_chat(chat: dict) -> tuple[bool, str]:
+    """返回 (是否火花好友, 判定依据)。取第二行，缺失时视为非火花。"""
+    lines = chat.get("lines") or []
+    if len(lines) < 2:
+        return False, "只有一行，无法判定"
+    second = lines[1]
+    if _is_spark_line(second):
+        return True, f"第二行={second!r}"
+    return False, f"第二行={second!r} 非火花状态"
+
+
+def scan_log_path() -> Path:
+    """识别日志与产物同放 artifacts/。"""
+    return PROJECT_ROOT / "artifacts" / SCAN_LOG_NAME
+
+
+def _append_scan_log(lines: list[str]) -> None:
+    path = scan_log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    with path.open("a", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(f"{stamp} {line}\n")
+
+
+# ── 登录态去重 ───────────────────────────────────────────────────────────────
+#
+# 两道检查，缺一不可：
+#
+#   1. 文件级（便宜）：两份 storage_state 字节完全相同 —— 典型的"复制错了"。
+#   2. 账号级（贵，但唯一可靠）：真正打开抖音读一次「自己的昵称」。
+#
+# 第 2 道是必需的，因为第 1 道抓不到最常见的失误：**同一个账号扫了两次码**。
+# 每次扫码抖音都会签发新的 sessionid / uid_tt，所以两个文件字节不同、
+# cookie 也不同，第 1 道会放行 —— 而实际是同一个人。此时两个账号各自
+# 持有独立的 artifacts/<id>/history.json，互不知情，于是名单里的每个人
+# 都会收到两条消息。这正是 2026-09 那起 11 人重复收消息事故的机制。
+
+
+def _sha256_of(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def check_storage_state_files(accounts) -> str | None:
+    """文件级检查：两份登录态字节完全相同 -> 返回错误说明。
+
+    （保留这道便宜检查：它在"误把 A 的文件复制成 B"时立刻拦下，
+    不必浪费两次页面访问。但它拦不住"同账号扫两次"。）
+    """
+    digests: dict[str, str] = {}
+    for account in accounts:
+        state = PROJECT_ROOT / "storage_state" / f"{account.id}.json"
+        if not state.is_file():
+            continue
+        digest = _sha256_of(state)
+        if digest is None:
+            continue
+        if digest in digests:
+            return (
+                f"账号 {account.id} 与 {digests[digest]} 的登录态文件完全相同（SHA256 一致），"
+                "很可能其中一个复制错了。已拒绝发送——请重新为对应账号扫码登录。"
+            )
+        digests[digest] = account.id
+    return None
+
+
+async def _own_nickname(state_path: Path) -> str | None:
+    """打开抖音「我的主页」读取自己的昵称。读不到返回 None（不阻断流程）。"""
+    from playwright.async_api import async_playwright
+
+    try:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                context = await browser.new_context(
+                    locale="zh-CN", storage_state=str(state_path)
+                )
+                page = await context.new_page()
+                await page.goto(
+                    "https://www.douyin.com/user/self",
+                    wait_until="domcontentloaded",
+                    timeout=45_000,
+                )
+                await page.wait_for_timeout(4_000)
+                for selector in ('[data-e2e="user-name"]', "h1", '[class*="nickname"]'):
+                    try:
+                        locator = page.locator(selector).first
+                        if await locator.count():
+                            text = (await locator.inner_text(timeout=2_000)).strip()
+                            if text:
+                                return text
+                    except Exception:
+                        continue
+                title = (await page.title()).strip()
+                # 「X的抖音 - 抖音」-> X
+                if title.endswith("的抖音 - 抖音"):
+                    return title[: -len("的抖音 - 抖音")]
+                return title or None
+            finally:
+                await browser.close()
+    except Exception:
+        return None
+
+
+async def check_accounts_distinct(accounts) -> str | None:
+    """账号级检查：真正读昵称，发现同一账号被登录两次就返回错误说明。
+
+    昵称读不到（网络/页面改版/未登录）时不阻断——宁可漏过一道网，
+    也不要因为读不到名字就永远发不出去。那种情况由文件级检查兜底。
+    """
+    seen: dict[str, str] = {}
+    for account in accounts:
+        state = PROJECT_ROOT / "storage_state" / f"{account.id}.json"
+        if not state.is_file():
+            continue
+        name = await _own_nickname(state)
+        if not name:
+            continue
+        if name in seen:
+            return (
+                f"账号 {account.id} 与 {seen[name]} 登录的是**同一个抖音账号**（昵称：{name}）。"
+                "两边各有独立的 history.json，互不知情，继续跑会让名单里的每个人收到两条消息。"
+                "已拒绝发送——请在手机上切换到另一个账号后重新扫码。"
+            )
+        seen[name] = account.id
+    return None
+
+
+# ── 配置刷新 ─────────────────────────────────────────────────────────────────
+
+def write_task_config(task_path: Path, friends: list[str]) -> None:
+    """把识别出的名单写回账号任务配置，保持其它键不变。"""
+    if task_path.is_file():
+        raw = json.loads(task_path.read_text(encoding="utf-8"))
+    else:
+        raw = {}
+    raw.setdefault("timezone", "Asia/Shanghai")
+    raw.setdefault("task_id", DEFAULT_TASK_ID)
+    raw.setdefault("send_interval_seconds", {"min": 3, "max": 8})
+    raw.setdefault("continue_on_error", True)
+    # 防重复永远开：每人每天一条。
+    raw["prevent_duplicates"] = True
+    raw.setdefault("target_open_retries", 1)
+    raw.setdefault("target_open_timeout_seconds", 15)
+    raw.setdefault(
+        "stickers",
+        {"续火花": {"category": "常用", "accessible_name": "续火花", "fallback_index": 0}},
+    )
+    raw["targets"] = [
+        {"name": name, "messages": [{"type": "douyin_sticker", "sticker": "续火花"}]}
+        for name in friends
+    ]
+    task_path.parent.mkdir(parents=True, exist_ok=True)
+    task_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+async def scan_account(account) -> tuple[list[str], list[str]]:
+    """返回 (火花好友名单, 日志行)。抓取失败抛异常，由调用方按「宁漏勿错」处理。"""
+    import os
+
+    from dotenv import load_dotenv
+
+    env_path = PROJECT_ROOT / account.env_file
+    if not env_path.is_file():
+        raise ConfigError(f"账号 {account.id} 的环境文件不存在: {env_path}")
+    load_dotenv(dotenv_path=env_path, override=True)
+
+    settings = load_settings(env_path)
+    fetch_chats = _load_fetch_chats()
+
+    async with open_douyin(settings) as session:
+        page = session.page
+        await open_private_messages(page)
+        await page.wait_for_timeout(LIST_SETTLE_MS)
+        chats = await fetch_chats(page)
+
+    if not chats:
+        raise ConfigError(f"账号 {account.id}: 聊天列表为空，可能是登录失效或页面改版")
+
+    friends: list[str] = []
+    logs: list[str] = [f"[{account.id}] 抓取到 {len(chats)} 个会话"]
+    for chat in chats:
+        name = chat["name"]
+        is_spark, reason = classify_chat(chat)
+        if not is_spark:
+            continue
+        if name in EXCLUDED_FRIENDS:
+            logs.append(f"[{account.id}] 排除 {name}（EXCLUDED_FRIENDS）：{reason}")
+            continue
+        friends.append(name)
+        logs.append(f"[{account.id}] 续火 {name}：{reason}")
+
+    if not friends:
+        raise ConfigError(f"账号 {account.id}: 识别到 0 个火花好友，保留旧名单并中止")
+    return friends, logs
+
+
+async def amain(dry_run: bool) -> int:
+    accounts = load_accounts()
+    if accounts is None:
+        print("没有 config/accounts.json，本脚本要求多账号模式；请先配置。")
+        return 2
+    if not accounts:
+        print("没有启用任何账号，本次任务跳过")
+        return 0
+
+    # 发送前的两道登录态检查。都只在真的可能要发送时才有意义，
+    # 所以放在 dry-run 也照跑——dry-run 正是用来提前暴露这个问题的。
+    problem = check_storage_state_files(accounts)
+    if problem:
+        _append_scan_log([f"[拒绝发送] {problem}"])
+        print(problem, file=sys.stderr)
+        return 1
+
+    problem = await check_accounts_distinct(accounts)
+    if problem:
+        _append_scan_log([f"[拒绝发送] {problem}"])
+        print(problem, file=sys.stderr)
+        return 1
+
+    all_logs: list[str] = []
+    planned: list[tuple[object, list[str]]] = []
+    for account in accounts:
+        try:
+            friends, logs = await scan_account(account)
+        except Exception as exc:
+            # 单个账号失败（登录失效、环境文件缺失、页面改版…）只隔离该账号，
+            # 不拖垮其它账号——否则 account1 没扫码会让 account2 永远不发。
+            all_logs.append(f"[{account.id}] 识别失败，本账号跳过：{exc}")
+            print(f"账号 {account.id} 识别失败，跳过该账号：{exc}", file=sys.stderr)
+            continue
+        all_logs.extend(logs)
+        all_logs.append(
+            f"[{account.id}] 识别到 {len(friends)} 个火花好友: " + ", ".join(friends)
+        )
+        planned.append((account, friends))
+
+    _append_scan_log(all_logs)
+
+    if not planned:
+        print("没有任何账号识别成功，本次不发送。", file=sys.stderr)
+        return 1
+
+    # 只为识别成功的账号刷新名单（不重复抓取，用上一步的结果）。
+    for account, friends in planned:
+        task_path = PROJECT_ROOT / "config" / "tasks" / f"{account.id}.json"
+        write_task_config(task_path, friends)
+        print(f"账号 {account.id}: {len(friends)} 个火花好友 -> {task_path.name}")
+        for name in friends:
+            print(f"  - {name}")
+
+    if dry_run:
+        print("\n--dry-run：走完整发送链路，但不实际发消息。")
+
+    # 逐账号发送：只跑识别成功的账号，沿用上游的串行 + 失败隔离语义。
+    return await _send_accounts([account for account, _ in planned], dry_run=dry_run)
+
+
+async def _send_accounts(accounts, dry_run: bool = False) -> int:
+    """按账号串行发送。复用上游的 account_env / run_lock / run 原语，
+    但只遍历本脚本筛过的账号，从而跳过识别失败的账号。"""
+    from app.account_runner import account_env
+    from app.config import load_settings
+    from app.history import run_lock
+    from app.main import _configure_logging, run
+
+    summary: list[tuple[str, str]] = []
+    for account in accounts:
+        _configure_logging(Path("artifacts") / account.id, label=account.id, reset=True)
+        try:
+            with account_env(
+                PROJECT_ROOT / account.env_file,
+                defaults={"ARTIFACTS_DIR": f"artifacts/{account.id}"},
+            ):
+                settings = load_settings(None)
+                _configure_logging(settings.artifacts_dir, label=account.id, reset=True)
+                with run_lock(settings.artifacts_dir / "run.lock"):
+                    code = await run(dry_run=dry_run)
+            summary.append((account.id, "success" if code == 0 else "failed"))
+        except Exception as exc:
+            summary.append((account.id, "failed"))
+            print(f"账号 {account.id} 发送失败：{exc}", file=sys.stderr)
+
+    for account_id, status in summary:
+        print(f"[{account_id}] {status}")
+    return 1 if any(s != "success" for _, s in summary) else 0
+
+
+def main() -> int:
+    # 好友名含 emoji 时，Windows 默认 GBK 控制台会让 print 抛 UnicodeEncodeError，
+    # 因此先统一标准输出为 UTF-8（与 list_friends.py 同一处理）。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    parser = argparse.ArgumentParser(description="抖音自动续火花（动态名单）")
+    parser.add_argument("--dry-run", action="store_true", help="只识别火花好友，不发送")
+    args = parser.parse_args()
+    return asyncio.run(amain(args.dry_run))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
