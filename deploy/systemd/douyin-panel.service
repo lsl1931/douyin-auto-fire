@@ -1,0 +1,21 @@
+[Unit]
+Description=Douyin Spark read-only dashboard
+After=network.target
+
+[Service]
+User=douyin-spark
+Group=douyin-spark
+WorkingDirectory=/tools/douyin-spark
+Environment=PANEL_BIND=127.0.0.1
+Environment=PANEL_PORT=8799
+ExecStart=/tools/douyin-spark/.venv/bin/python scripts/dashboard.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+# 面板只读产物：一个可写路径都不给，真去写就会失败。
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

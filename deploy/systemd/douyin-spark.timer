@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Douyin Spark daily at 21:00
+
+[Timer]
+OnCalendar=*-*-* 21:00:00
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

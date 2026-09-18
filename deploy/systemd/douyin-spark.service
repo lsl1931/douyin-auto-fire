@@ -1,0 +1,22 @@
+[Unit]
+Description=Douyin Spark (动态识别火花好友 + 续火花)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=douyin-spark
+Group=douyin-spark
+WorkingDirectory=/tools/douyin-spark
+Environment=HEADLESS=true
+ExecStart=/tools/douyin-spark/.venv/bin/python scripts/run_spark.py
+TimeoutStartSec=45min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# run_spark.py 要把识别结果写回 config/tasks/，产物写 artifacts/，其余一律只读。
+ReadWritePaths=/tools/douyin-spark/artifacts /tools/douyin-spark/config
+
+[Install]
+WantedBy=multi-user.target
