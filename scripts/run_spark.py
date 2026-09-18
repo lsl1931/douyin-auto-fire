@@ -173,9 +173,21 @@ async def _own_nickname(state_path: Path) -> str | None:
                 await page.goto(
                     "https://www.douyin.com/user/self",
                     wait_until="domcontentloaded",
-                    timeout=45_000,
+                    timeout=60_000,
                 )
                 await page.wait_for_timeout(4_000)
+                # 昵称文字可能晚于 DOM 挂载（服务器上实测：h1 已在但 inner_text 为空，
+                # 于是三道选择器全落空 -> 返回 None -> 去重检查静默失效）。
+                # 等稳定的 [data-e2e="user-info"] 出现，取它文本第一行即昵称。
+                try:
+                    info = page.locator('[data-e2e="user-info"]').first
+                    await info.wait_for(state="attached", timeout=15_000)
+                    text = (await info.inner_text(timeout=3_000)).strip()
+                    first_line = text.splitlines()[0].strip() if text else ""
+                    if first_line:
+                        return first_line
+                except Exception:
+                    pass
                 for selector in ('[data-e2e="user-name"]', "h1", '[class*="nickname"]'):
                     try:
                         locator = page.locator(selector).first
