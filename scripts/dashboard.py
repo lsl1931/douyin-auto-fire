@@ -1,27 +1,36 @@
 from __future__ import annotations
 
-"""抖音续火花只读面板（单文件，纯标准库，无前端依赖）。
+"""抖音续火花面板（单文件，纯标准库，无前端依赖）。
 
-只**读** artifacts/ 与 config/ 下的既有产物：不写文件、不发消息、不碰登录态。
+只读 + 受控写：
+  - 读 artifacts/ config/ scripts/ 下的既有产物；
+  - **只**能写 config/accounts.json（账号增删），其余一律只读；
+  - 不发送任何消息、不碰登录态（storage_state/ 永不删改）。
 
 用法：
-    .venv/bin/python scripts/dashboard.py --print              # 命令行摘要，不开端口
-    .venv/bin/python scripts/dashboard.py --host 127.0.0.1 --port 8799
+    .venv/bin/python scripts/dashboard.py --print               # 命令行摘要
+    .venv/bin/python scripts/dashboard.py --host 0.0.0.0 --port 8799
 
-鉴权：环境变量 PANEL_TOKEN（未设且监听非回环地址时拒绝启动 —— history.json 里是
-好友真实昵称，不能裸奔在公网上）。可选 PANEL_SCHEDULE_TEXT 改页脚文案。
+鉴权：PANEL_TOKEN 强制（监听非回环地址且未设 -> 拒绝启动）。
+写操作：POST + 一次性 nonce（GET 绝不触发写）。
 """
 
 import argparse
 import base64
+import hashlib
 import html
 import json
 import os
 import re
+import secrets
+import subprocess
 import sys
+import tempfile
+import threading
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,13 +38,24 @@ SPARK_TZ = "Asia/Shanghai"
 HEATMAP_DAYS = 14      # 热力格天数
 STATE_WARN_DAYS = 25   # 登录态超过这么多天没更新 -> 黄
 STATE_BAD_DAYS = 30    # 超过这么多天 -> 红（大概率该重新扫码）
-SCAN_LOG_TAIL = 400
+SCAN_LOG_TAIL = 40     # 页面上展示的 scan log 行数
+SCAN_LOG_SCAN = 4000   # 解析 tick 时最多回看多少行
+DEFAULT_TICK_HOURS = (21, 22, 23)
+NONCE_STORE_MAX = 512
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # 对应 run_spark.py 写入 spark_scan.log 的行式：
 #   2026-09-18T21:00:38+08:00 [account1] 续火 蔡锦翔：第二行='312'
 SCAN_RE = re.compile(r"\[(?P<account>[^\]]+)\] 续火 (?P<name>.+?)：第二行='(?P<spark>[^']*)'")
-EXCLUDED_RE = re.compile(r"EXCLUDED_FRIENDS: set\[str\] = \{(?P<body>[^}]*)\}")
+# 排除名单现在住在环境变量里（见 run_spark.py 的 excluded_friends()），不在源码里。
+EXCLUDED_LINE_RE = re.compile(r"^\s*EXCLUDED_FRIENDS\s*=\s*(?P<value>.*)$", re.MULTILINE)
+# 运行标记（run_spark.amain 顶部写入，浏览器动作之前）
+STAMP_RE = re.compile(r"^(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2})?)")
+RUN_MARK = "[run] 开始"
+SKIP_MARK = "[跳过]"
+# systemd OnCalendar，形如  *-*-* 21,22,23:00:00
+ONCAL_RE = re.compile(r"^\s*\*-\*-\*\s+(?P<hours>\d{1,2}(?:,\d{1,2})*):(?P<minute>\d{2}):(?P<second>\d{2})\s*$")
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 # ── 纯解析（无 IO，可测） ────────────────────────────────────────────────────
@@ -75,6 +95,62 @@ def parse_spark_days(lines: list[str]) -> dict[str, dict[str, str]]:
     return out
 
 
+def parse_scan_events(lines: list[str]) -> dict[str, dict[str, int]]:
+    """scan log -> {"YYYY-MM-DDTHH": {run/skip/recognized: 条数}}。
+
+    按「日期+小时」分桶，因为一次 tick 触发就落在它自己的那一小时里。
+    """
+    events: dict[str, dict[str, int]] = {}
+    for line in lines:
+        stamp = STAMP_RE.match(line)
+        if not stamp:
+            continue
+        bucket_key = stamp["stamp"][:13]  # YYYY-MM-DDTHH
+        bucket = events.setdefault(bucket_key, {"run": 0, "skip": 0, "recognized": 0})
+        if RUN_MARK in line:
+            bucket["run"] += 1
+        elif SKIP_MARK in line:
+            bucket["skip"] += 1
+        elif SCAN_RE.search(line) or "识别到" in line:
+            bucket["recognized"] += 1
+    return events
+
+
+def parse_oncalendar_hours(text: str, fallback: tuple[int, ...] = DEFAULT_TICK_HOURS) -> tuple[int, ...]:
+    """从 systemd OnCalendar 里取触发小时。解析不出就回退默认值。"""
+    for raw in (text or "").splitlines():
+        match = ONCAL_RE.match(raw.strip())
+        if not match:
+            continue
+        hours: list[int] = []
+        for piece in match["hours"].split(","):
+            piece = piece.strip()
+            if piece.isdigit() and 0 <= int(piece) <= 23:
+                hours.append(int(piece))
+        if hours:
+            return tuple(sorted(set(hours)))
+    return fallback
+
+
+def classify_tick(events: dict[str, int] | None, hour: int, now_hour: int) -> tuple[str, str]:
+    """单个 tick 的状态 -> (状态码, 人话)。
+
+    状态码：skipped / sent / stuck / pending / not_fired
+    """
+    if events is None:
+        return ("pending", "未到点") if hour > now_hour else ("not_fired", "未触发")
+    if events.get("skip"):
+        return "skipped", "早退跳过（当天已完成）"
+    if events.get("recognized"):
+        return "sent", "已发送"
+    if events.get("run"):
+        # 打了运行标记却没有任何后续行 —— 正是「卡在浏览器启动」的特征。
+        return "stuck", "卡死（已触发但无任何记录）"
+    return "not_fired", "未触发"
+
+
+# ── IO ──────────────────────────────────────────────────────────────────────
+
 def tail_lines(path: Path, limit: int) -> list[str]:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -85,6 +161,58 @@ def tail_lines(path: Path, limit: int) -> list[str]:
 
 def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ── 调度（systemd） ─────────────────────────────────────────────────────────
+
+def _systemctl(*args: str) -> str:
+    """跑 systemctl 取属性。失败/超时一律返回空串（面板不能因此 500）。"""
+    try:
+        done = subprocess.run(
+            ["systemctl", *args],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        return done.stdout if done.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def read_schedule(timer: str = "douyin-spark.timer") -> dict:
+    """读 timer 的 OnCalendar / 下次 / 上次触发。读不到就退回默认。
+
+    面板用户（douyin-spark）实测能读 systemctl，但读不到 journalctl ——
+    所以 tick 判定只用 systemctl + spark_scan.log。
+    """
+    raw = _systemctl("show", timer, "-p", "OnCalendar", "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec")
+    fields: dict[str, str] = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key.strip()] = value.strip()
+    calendar = fields.get("OnCalendar", "")
+    hours = parse_oncalendar_hours(calendar)
+    return {
+        "timer": timer,
+        "on_calendar": calendar,
+        "hours": hours,
+        "next_elapse": fields.get("NextElapseUSecRealtime", ""),
+        "last_trigger": fields.get("LastTriggerUSec", ""),
+        "readable": bool(raw),
+    }
+
+
+def build_ticks(root: Path, schedule: dict, now: datetime) -> list[dict]:
+    """当天每个 tick 的状态。数据源：scan log 分桶 + 当前小时。"""
+    lines = tail_lines(root / "artifacts" / "spark_scan.log", SCAN_LOG_SCAN)
+    events = parse_scan_events(lines)
+    today = now.date().isoformat()
+    now_hour = now.hour
+    ticks: list[dict] = []
+    for hour in schedule["hours"]:
+        bucket_key = f"{today}T{hour:02d}"
+        code, text = classify_tick(events.get(bucket_key), hour, now_hour)
+        ticks.append({"hour": hour, "label": f"{hour:02d}:00", "state": code, "text": text})
+    return ticks
 
 
 # ── 汇总 ────────────────────────────────────────────────────────────────────
@@ -101,23 +229,28 @@ def build_account(root: Path, account: dict, today: str, spark_days: dict) -> di
         "last_run": None,
         "state_age_days": None,
         "excluded": [],
+        "missing": [],
         "error": None,
     }
+    # 热力格只依赖"今天的日期"，不依赖任何文件 —— 先无条件铺满，
+    # 这样即使下面读文件抛异常，卡片也能正常渲染（缺数据 = 全灰格）。
+    cursor = datetime.now(ZoneInfo(SPARK_TZ)).date()
+    for offset in range(HEATMAP_DAYS - 1, -1, -1):
+        date = (cursor - timedelta(days=offset)).isoformat()
+        view["days"].append({"date": date, "success": 0, "failed": 0, "unknown": 0, "has_data": False})
+    view["today"] = next((row for row in view["days"] if row["date"] == today), None)
+
     try:
         task = read_json(root / "config" / "tasks" / f"{account_id}.json")
         view["roster"] = [str(target.get("name", "?")) for target in task.get("targets", [])]
         history = read_json(root / "artifacts" / account_id / "history.json")
         days = aggregate_days(history)
 
-        cursor = datetime.now(ZoneInfo(SPARK_TZ)).date()
-        for offset in range(HEATMAP_DAYS - 1, -1, -1):
-            date = (cursor - timedelta(days=offset)).isoformat()
-            counts = days.get(date)
-            row = {"date": date, "success": 0, "failed": 0, "unknown": 0, "has_data": counts is not None}
+        for row in view["days"]:
+            counts = days.get(row["date"])
             if counts:
                 row.update(counts)
-            view["days"].append(row)
-        view["today"] = next((row for row in view["days"] if row["date"] == today), None)
+                row["has_data"] = True
 
         send_days = sorted(days)
         view["last_send_day"] = send_days[-1] if send_days else None
@@ -133,12 +266,31 @@ def build_account(root: Path, account: dict, today: str, spark_days: dict) -> di
     except Exception as exc:  # 面板宁可少显示一块，也不能整页 500
         view["error"] = f"{type(exc).__name__}: {exc}"
 
-    # 排除名单住在 run_spark.py 里（单一真源），这里只做展示用的源码解析。
-    # ponytail: run_spark.py 改了写法这里就显示不出来；要更稳就把名单挪进 config。
+    # 还缺什么才能跑。独立 try：新账号缺文件是**正常状态**，不能污染上面的 error。
     try:
-        match = EXCLUDED_RE.search((root / "scripts" / "run_spark.py").read_text(encoding="utf-8"))
-        if match:
-            view["excluded"] = re.findall(r'''['"]([^'"]+)['"]''', match["body"])
+        if not (root / str(account.get("env_file", f".env.{account_id}"))).is_file():
+            view["missing"].append("环境文件")
+        if not (root / "storage_state" / f"{account_id}.json").is_file():
+            view["missing"].append("登录态（未扫码）")
+        if not (root / "config" / "tasks" / f"{account_id}.json").is_file():
+            view["missing"].append("任务名单（下次运行自动生成）")
+    except Exception:
+        pass
+
+    # 排除名单住在环境变量里（见 run_spark.py 的 excluded_friends()）。按账号读它自己的
+    # env 文件，取不到再回退顶层 .env —— 名单本来就可以按账号分别配置。
+    try:
+        for env_path in (
+            root / str(account.get("env_file", f".env.{account_id}")),
+            root / ".env",
+        ):
+            if not env_path.is_file():
+                continue
+            match = EXCLUDED_LINE_RE.search(env_path.read_text(encoding="utf-8", errors="replace"))
+            if match:
+                raw = match["value"].strip().strip(chr(34)).strip(chr(39))
+                view["excluded"] = [n.strip() for n in raw.split(",") if n.strip()]
+                break
     except OSError:
         pass
 
@@ -146,64 +298,198 @@ def build_account(root: Path, account: dict, today: str, spark_days: dict) -> di
     return view
 
 
+def read_accounts(root: Path) -> list[dict]:
+    raw = read_json(root / "config" / "accounts.json")
+    accounts = raw.get("accounts") if isinstance(raw, dict) else None
+    if not isinstance(accounts, list):
+        raise ValueError("config/accounts.json 缺少 accounts 数组")
+    return accounts
+
+
 def build_status(root: Path) -> dict:
     now = datetime.now(ZoneInfo(SPARK_TZ))
     today = now.date().isoformat()
-    scan_lines = tail_lines(root / "artifacts" / "spark_scan.log", SCAN_LOG_TAIL)
+    schedule = read_schedule()
+    scan_lines = tail_lines(root / "artifacts" / "spark_scan.log", SCAN_LOG_SCAN)
     spark_by_account = parse_spark_days(scan_lines)
     try:
-        accounts = read_json(root / "config" / "accounts.json").get("accounts", [])
+        accounts = read_accounts(root)
     except Exception as exc:
         return {
             "generated_at": now.isoformat(timespec="seconds"),
             "today": today,
             "accounts": [],
             "scan_log_tail": [],
+            "ticks": build_ticks(root, schedule, now),
+            "schedule": schedule,
+            "config_digest": "",
             "error": f"读不到 config/accounts.json：{exc}",
         }
     return {
         "generated_at": now.isoformat(timespec="seconds"),
         "today": today,
         "timezone": SPARK_TZ,
-        "schedule_text": os.environ.get("PANEL_SCHEDULE_TEXT", "每天 21:00（systemd douyin-spark.timer）"),
+        "schedule_text": os.environ.get("PANEL_SCHEDULE_TEXT") or (
+            "每天 " + " / ".join(f"{h:02d}:00" for h in schedule["hours"]) + "（systemd " + schedule["timer"] + "）"
+        ),
+        "schedule": schedule,
+        "ticks": build_ticks(root, schedule, now),
+        "config_digest": _digest(_accounts_path(root)),
         "accounts": [
             build_account(root, account, today, spark_by_account.get(str(account.get("id", "")), {}))
             for account in accounts
         ],
-        "scan_log_tail": scan_lines[-40:],
+        "scan_log_tail": scan_lines[-SCAN_LOG_TAIL:],
     }
+# ── 图标 ────────────────────────────────────────────────────────────────────
+#
+# 内联成 data URI：面板是单文件、无静态路由，这样 favicon 不需要额外请求，
+# 也不会因为多一个静态文件而产生 404。苹果触屏图标用满幅方版（iOS 自己切圆角）。
+ICON_SVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\" role=\"img\" aria-label=\"续火花\"><defs><linearGradient id=\"f\" x1=\"0.5\" y1=\"0\" x2=\"0.5\" y2=\"1\"><stop offset=\"0\" stop-color=\"#FFCE5C\"/><stop offset=\".5\" stop-color=\"#FF9500\"/><stop offset=\"1\" stop-color=\"#FF3B30\"/></linearGradient></defs><rect width=\"64\" height=\"64\" rx=\"14.5\" fill=\"url(#f)\"/><path d=\"M32 54C23 54 16 47 16 38 16 30 22 24 25 12 26 22 29 27 31 29 32 22 33 15 35 9 42 18 48 28 48 38 48 47 41 54 32 54Z\" fill=\"#fff\"/></svg>"
 
+ICON_DATA_URI = "data:image/svg+xml," + quote(ICON_SVG, safe="")
 
 # ── 渲染 ────────────────────────────────────────────────────────────────────
 
+# Apple 设计语言。深浅两套跟随系统（prefers-color-scheme），无需 JS 探测。
+# 字体栈把 -apple-system 放最前：手机上直接吃到 SF Pro，观感天然"像 Apple"。
 CSS = """
-:root { color-scheme: dark; }
-body { font: 14px/1.5 "Noto Sans CJK SC", ui-sans-serif, system-ui; margin: 24px; background: #14161a; color: #e6e6e6; }
-h1 { font-size: 18px; margin: 0 0 4px; }
-.sub { color: #8a8f98; margin-bottom: 18px; }
-.cards { display: flex; gap: 16px; flex-wrap: wrap; }
-.card { background: #1c1f26; border: 1px solid #2a2e37; border-radius: 10px; padding: 14px 16px; min-width: 340px; flex: 1 1 360px; }
-.card h2 { font-size: 15px; margin: 0 0 8px; }
-.kvs { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
-.k { color: #8a8f98; }
-.ok { color: #4ec97a; } .warn { color: #e0b341; } .bad { color: #ef6d6d; } .muted { color: #6b7078; }
-table { border-collapse: collapse; margin-top: 12px; width: 100%; }
-th, td { border-bottom: 1px solid #262a32; padding: 4px 8px; text-align: left; font-variant-numeric: tabular-nums; }
-.cell { width: 24px; height: 18px; border-radius: 4px; display: inline-block; background: #23262d; margin-right: 2px; }
-.g0 { background: #ef6d6d; } .g1 { background: #b8863b; } .g2 { background: #6f9a4a; } .g3 { background: #4ec97a; }
-details { margin-top: 12px; }
-pre { background: #101216; padding: 10px; overflow: auto; max-height: 420px; font-size: 12px; }
-.badge { font-size: 12px; padding: 1px 6px; border-radius: 999px; border: 1px solid #2a2e37; }
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbfd; --elev: #ffffff; --text: #1d1d1f; --text2: #6e6e73; --text3: #86868b;
+  --line: #d2d2d7; --line-soft: #e8e8ed; --fill: #f5f5f7;
+  --blue: #0071e3; --green: #34c759; --orange: #ff9f0a; --red: #ff3b30; --gray: #8e8e93;
+  --radius: 18px; --radius-sm: 12px;
+  --shadow: 0 2px 12px rgba(0,0,0,.05), 0 8px 32px rgba(0,0,0,.04);
+  --glass: rgba(251,251,253,.72);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #000; --elev: #1c1c1e; --text: #f5f5f7; --text2: #a1a1a6; --text3: #86868b;
+    --line: #38383a; --line-soft: #2c2c2e; --fill: #2c2c2e;
+    --blue: #0a84ff; --green: #30d158; --orange: #ff9f0a; --red: #ff453a; --gray: #98989d;
+    --shadow: 0 2px 12px rgba(0,0,0,.4), 0 8px 32px rgba(0,0,0,.3);
+    --glass: rgba(28,28,30,.72);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 17px/1.47 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; letter-spacing: -0.01em;
+}
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px 80px; }
+header { position: sticky; top: 0; z-index: 10; background: var(--glass);
+  backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--line-soft); }
+header .inner { max-width: 1120px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+header .brand { font-size: 21px; font-weight: 600; letter-spacing: -0.02em;
+  display: inline-flex; align-items: center; gap: 9px; }
+header .logo { border-radius: 7px; display: block; }
+header .meta { color: var(--text3); font-size: 13px; }
+.hero { padding: 44px 0 6px; }
+.hero h1 { font-size: 40px; line-height: 1.08; font-weight: 700; letter-spacing: -0.025em; margin: 0 0 10px; }
+.hero .lead { color: var(--text2); font-size: 19px; margin: 0; }
+.eyebrow { font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--text3); margin: 0 0 10px; }
+section { margin-top: 44px; }
+section > h2 { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; margin: 0 0 16px; }
+.ticks { display: flex; gap: 12px; flex-wrap: wrap; }
+.tick { flex: 1 1 170px; background: var(--elev); border: 1px solid var(--line-soft);
+  border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow); }
+.tick .h { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.tick .t { color: var(--text2); font-size: 14px; margin-top: 5px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 7px; vertical-align: middle; }
+.d-green { background: var(--green); } .d-blue { background: var(--blue); }
+.d-orange { background: var(--orange); } .d-red { background: var(--red); } .d-gray { background: var(--gray); }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+.card { background: var(--elev); border: 1px solid var(--line-soft); border-radius: var(--radius);
+  padding: 26px 28px; box-shadow: var(--shadow); }
+.card.off { opacity: .62; }
+.card h3 { font-size: 21px; font-weight: 600; letter-spacing: -0.02em; margin: 0 0 18px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.kv { display: grid; grid-template-columns: 96px 1fr; gap: 9px 14px; font-size: 15px; }
+.kv .k { color: var(--text3); }
+.badge { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 6px; }
+.b-green { background: rgba(52,199,89,.14); color: var(--green); }
+.b-blue { background: rgba(0,113,227,.12); color: var(--blue); }
+.b-orange { background: rgba(255,159,10,.16); color: var(--orange); }
+.b-red { background: rgba(255,59,48,.14); color: var(--red); }
+.b-gray { background: var(--fill); color: var(--text2); }
+.heat { display: flex; gap: 4px; margin: 18px 0 6px; }
+.cell { flex: 1 1 0; height: 30px; border-radius: 7px; min-width: 8px; }
+.g0 { background: var(--red); } .g1 { background: var(--orange); }
+.g2 { background: #a8d18d; } .g3 { background: var(--green); }
+.gx { background: var(--fill); border: 1px solid var(--line-soft); }
+.heat-k { font-size: 12px; color: var(--text3); display: flex; justify-content: space-between; }
+details { margin-top: 16px; }
+summary { cursor: pointer; color: var(--blue); font-size: 15px; }
+pre { background: var(--fill); padding: 14px; border-radius: var(--radius-sm); overflow: auto;
+  max-height: 380px; font-size: 12px; line-height: 1.5; margin: 12px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text2); }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+.chip { font-size: 13px; padding: 5px 12px; border-radius: 999px; background: var(--fill); color: var(--text2); }
+form.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0; }
+input[type=text] { font: inherit; padding: 11px 14px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line); background: var(--elev); color: var(--text); min-width: 190px; }
+input[type=text]:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(0,113,227,.18); }
+button { font: inherit; font-weight: 500; padding: 11px 20px; border-radius: 999px; border: none;
+  cursor: pointer; background: var(--blue); color: #fff;
+  transition: transform .12s ease, opacity .12s ease; }
+button:hover { opacity: .88; } button:active { transform: scale(.97); }
+button.ghost { background: var(--fill); color: var(--text); }
+button.danger { background: rgba(255,59,48,.12); color: var(--red); }
+.actions { display: flex; gap: 8px; margin-top: 18px; flex-wrap: wrap; }
+.note { color: var(--text3); font-size: 13px; margin-top: 12px; line-height: 1.6; }
+.flash { margin: 20px 0 0; padding: 14px 18px; border-radius: var(--radius-sm); font-size: 15px; }
+.flash.ok { background: rgba(52,199,89,.12); color: var(--green); }
+.flash.err { background: rgba(255,59,48,.12); color: var(--red); }
+.muted { color: var(--text3); }
+footer { margin-top: 64px; padding-top: 26px; border-top: 1px solid var(--line-soft);
+  color: var(--text3); font-size: 13px; line-height: 1.75; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  background: var(--fill); padding: 2px 6px; border-radius: 5px; color: var(--text2); }
 """
+# 注：prefers-reduced-motion 的用户不想要动效，把过渡关掉。
+CSS += """
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (max-width: 640px) {
+  .hero h1 { font-size: 32px; }
+  .wrap { padding: 0 16px 56px; }
+  header .inner { padding: 12px 16px; }
+  .kv { grid-template-columns: 84px 1fr; }
+}
+"""
+
+TICK_STYLE = {
+    "skipped": ("d-gray", "b-gray", "跳过"),
+    "sent": ("d-green", "b-green", "已发送"),
+    "stuck": ("d-red", "b-red", "卡死"),
+    "pending": ("d-blue", "b-blue", "等待"),
+    "not_fired": ("d-orange", "b-orange", "未触发"),
+}
 
 
 def _esc(value) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _friendly_time(value) -> str:
+    """ISO 时间戳 -> 「今天 23:42」。页脚给机器看的格式没人愿意读。"""
+    raw = str(value or "")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return raw or "-"
+    today = datetime.now(ZoneInfo(SPARK_TZ)).date()
+    if parsed.date() == today:
+        return "今天 " + parsed.strftime("%H:%M")
+    return parsed.strftime("%Y-%m-%d %H:%M")
+
+
 def _heat_cell(day: dict) -> str:
     if not day["has_data"]:
-        return f'<span class="cell" title="{_esc(day["date"] + " 无记录")}"></span>'
+        return f'<span class="cell gx" title="{_esc(day["date"] + " 无记录")}"></span>'
     total = day["success"] + day["failed"] + day["unknown"]
     rate = day["success"] / total if total else 0
     if day["failed"] or day["unknown"]:
@@ -214,78 +500,169 @@ def _heat_cell(day: dict) -> str:
     return f'<span class="cell {grade}" title="{_esc(title)}"></span>'
 
 
-def _today_line(view: dict) -> str:
+def _today_badge(view: dict) -> str:
     today = view.get("today") or {}
+    if view.get("error"):
+        return '<span class="badge b-red">读取异常</span>'
     if not today.get("has_data"):
-        return '<span class="badge warn">今日未跑</span>'
+        return '<span class="badge b-orange">今日未跑</span>'
     if today["failed"] or today["unknown"]:
-        return f'<span class="badge bad">今日 成功 {today["success"]} / 失败 {today["failed"]} / 待确认 {today["unknown"]}</span>'
-    return f'<span class="badge ok">今日已完成 {today["success"]} 人</span>'
+        return (f'<span class="badge b-red">成功 {today["success"]} · 失败 {today["failed"]}'
+                f' · 待确认 {today["unknown"]}</span>')
+    return f'<span class="badge b-green">今日已完成 {today["success"]} 人</span>'
 
 
-def _state_line(view: dict) -> str:
+def _state_badge(view: dict) -> str:
     age = view.get("state_age_days")
     if age is None:
-        return '<span class="bad">无登录态文件</span>'
+        return '<span class="badge b-red">无登录态文件</span>'
     if age >= STATE_BAD_DAYS:
-        return f'<span class="bad">{age} 天前扫码（需要重新登录）</span>'
+        return f'<span class="badge b-red">{age} 天前扫码 · 需重新登录</span>'
     if age >= STATE_WARN_DAYS:
-        return f'<span class="warn">{age} 天前扫码，快到期</span>'
-    return f'<span class="ok">{age} 天前扫码</span>'
+        return f'<span class="badge b-orange">{age} 天前扫码 · 快到期</span>'
+    return f'<span class="badge b-gray">{age} 天前扫码</span>'
 
 
-def render_html(status: dict) -> str:
-    cards = []
-    for view in status.get("accounts", []):
-        last_run = view.get("last_run") or {}
-        roster = "、".join(
-            f"{name}（{spark}）" if spark else name for name, spark in view["spark_days"].items()
-        )
-        excluded = "、".join(view["excluded"])
-        dry_note = ' <span class="muted">(dry-run)</span>' if last_run.get("dry_run") else ""
-        error_row = f'<div class=k>读取错误</div><div class=bad>{_esc(view["error"])}</div>' if view.get("error") else ""
-        cards.append(
-            "<div class=card><h2>"
-            + _esc(view["id"])
-            + (' <span class=muted>(已停用)</span>' if not view["enabled"] else "")
-            + "</h2><div class=kvs>"
-            + f'<div class=k>状态</div><div>{_today_line(view)}</div>'
-            + f'<div class=k>名单</div><div>{_esc(len(view["roster"]))} 人'
-            + (f" · 排除 {_esc(excluded)}" if excluded else "") + "</div>"
-            + f'<div class=k>登录态</div><div>{_state_line(view)}</div>'
-            + f'<div class=k>最近发送</div><div>{_esc(view.get("last_send_day") or "无记录")}</div>'
-            + f'<div class=k>最近一次运行</div><div>{_esc(last_run.get("finished_at") or "无")}{dry_note}</div>'
-            + error_row
-            + "</div>"
-            + f"<table><tr><th>近 {HEATMAP_DAYS} 天</th><td>"
-            + "".join(_heat_cell(day) for day in view["days"])
-            + "</td></tr></table>"
-            + "<details><summary>名单明细（括号内为识别到的火花状态）</summary>"
-            + f"<div>{_esc(roster) or '<span class=muted>空</span>'}</div></details>"
-            + "</div>"
-        )
-
-    parts = [
-        "<!doctype html><html lang=zh><head><meta charset=utf-8>",
-        '<meta http-equiv="refresh" content="60"><title>抖音续火花面板</title>',
-        f"<style>{CSS}</style></head><body>",
-        "<h1>🔥 抖音续火花</h1>",
-        f'<div class=sub>生成于 {_esc(status.get("generated_at", "-"))} · '
-        f'{_esc(status.get("schedule_text", ""))} · 页面每 60 秒自动刷新</div>',
-    ]
+def _overall_lead(status: dict) -> str:
+    accounts = status.get("accounts", [])
     if status.get("error"):
-        parts.append(f'<div class=bad>{_esc(status["error"])}</div>')
-    parts.append('<div class="cards">' + "".join(cards) + "</div>")
+        return _esc(status["error"])
+    if not accounts:
+        return "还没有配置任何账号。"
+    done = [a for a in accounts if a.get("today", {}).get("has_data")
+            and not a["today"]["failed"] and not a["today"]["unknown"]]
+    stuck = [t for t in status.get("ticks", []) if t["state"] == "stuck"]
+    if stuck:
+        return f"{stuck[0]['label']} 那次卡死了 —— 后续补跑应已兜住，请看下方时间线。"
+    if len(done) == len(accounts):
+        return f"今天 {len(accounts)} 个账号都已续完。"
+    pending = [a for a in accounts if a["enabled"] and a not in done]
+    return f"今天还有 {len(pending)} 个账号没跑完。"
+
+
+def _account_card(view: dict, nonce: str, digest: str) -> str:
+    last_run = view.get("last_run") or {}
+    dry_note = ' <span class="muted">(dry-run)</span>' if last_run.get("dry_run") else ""
+    roster = "、".join(
+        f"{name}（{spark}）" if spark else name for name, spark in view["spark_days"].items()
+    )
+    excluded = "、".join(view["excluded"])
+    error_row = (f'<div class="k">错误</div><div class="bad">{_esc(view["error"])}</div>'
+                 if view.get("error") else "")
+    missing = view.get("missing") or []
+    missing_html = (
+        '<div class="chips">' + "".join(f'<span class="chip">缺：{_esc(m)}</span>' for m in missing) + "</div>"
+        if missing else ""
+    )
+    toggle_label = "停用" if view["enabled"] else "启用"
+    account_id = view["id"]
+    return (
+        f'<div class="card{" off" if not view["enabled"] else ""}">'
+        f'<h3>{_esc(account_id)}'
+        + ("" if view["enabled"] else ' <span class="badge b-gray">已停用</span>')
+        + "</h3>"
+        '<div class="kv">'
+        f'<div class="k">状态</div><div>{_today_badge(view)}</div>'
+        f'<div class="k">名单</div><div>{len(view["roster"])} 人'
+        + (f' · 排除 {_esc(excluded)}' if excluded else "") + "</div>"
+        f'<div class="k">登录态</div><div>{_state_badge(view)}</div>'
+        f'<div class="k">最近发送</div><div>{_esc(view.get("last_send_day") or "无记录")}</div>'
+        f'<div class="k">最近运行</div><div>{_esc(_friendly_time(last_run.get("finished_at")) if last_run.get("finished_at") else "无")}{dry_note}</div>'
+        + error_row
+        + "</div>"
+        + missing_html
+        + '<div class="heat">' + "".join(_heat_cell(day) for day in view["days"]) + "</div>"
+        + (f'<div class="heat-k"><span>{_esc(view["days"][0]["date"])}</span>'
+           f'<span>{_esc(view["days"][-1]["date"])}</span></div>' if view["days"] else "")
+        + "<details><summary>名单明细（括号内为识别到的火花状态）</summary>"
+        + f'<div class="chips">'
+        + ("".join(f'<span class="chip">{_esc(n)}</span>' for n in view["spark_days"])
+           or '<span class="muted">空</span>')
+        + "</div></details>"
+        + '<div class="actions">'
+        + '<form class="row" method="post" action="/accounts/toggle">'
+          f'<input type="hidden" name="nonce" value="{_esc(nonce)}">'
+          f'<input type="hidden" name="digest" value="{_esc(digest)}">'
+          f'<input type="hidden" name="id" value="{_esc(account_id)}">'
+          f'<button class="ghost" type="submit">{toggle_label}</button></form>'
+        + '<form class="row" method="post" action="/accounts/delete">'
+          f'<input type="hidden" name="nonce" value="{_esc(nonce)}">'
+          f'<input type="hidden" name="digest" value="{_esc(digest)}">'
+          f'<input type="hidden" name="id" value="{_esc(account_id)}">'
+          f'<button class="danger" type="submit">删除</button></form>'
+        + "</div></div>"
+    )
+
+
+def render_html(status: dict, nonce: str = "", flash: tuple[str, str] | None = None) -> str:
+    schedule = status.get("schedule") or {}
+    ticks = status.get("ticks") or []
+    tick_cards = []
+    for tick in ticks:
+        dot, badge, short = TICK_STYLE.get(tick["state"], ("d-gray", "b-gray", tick["state"]))
+        tick_cards.append(
+            f'<div class="tick"><div class="h">{_esc(tick["label"])}</div>'
+            f'<div class="t"><span class="dot {dot}"></span>{_esc(tick["text"])}</div>'
+            f'<div style="margin-top:12px"><span class="badge {badge}">{_esc(short)}</span></div></div>'
+        )
+    if not tick_cards:
+        tick_cards.append('<div class="tick"><div class="t muted">读不到调度信息</div></div>')
+
+    digest = status.get("config_digest", "")
+    cards = "".join(_account_card(v, nonce, digest) for v in status.get("accounts", []))
+    if not cards:
+        cards = '<div class="card"><p class="muted">还没有账号。用下面的表单添加第一个。</p></div>'
+
+    flash_html = ""
+    if flash:
+        kind, message = flash
+        flash_html = f'<div class="flash {"ok" if kind == "ok" else "err"}">{_esc(message)}</div>'
+
     tail = "\n".join(status.get("scan_log_tail", []))
-    parts.append(
-        f"<details><summary>spark_scan.log（最近 40 行，名单识别过程）</summary><pre>{_esc(tail)}</pre></details>"
+    last_trigger = _esc(_friendly_time(schedule.get("last_trigger")))
+    next_elapse = _esc(_friendly_time(schedule.get("next_elapse")))
+
+    return (
+        "<!doctype html><html lang=zh><head><meta charset=utf-8>"
+        '<meta name=viewport content="width=device-width,initial-scale=1">'
+        "<title>抖音续火花</title>"
+        + f"<link rel=icon type=image/svg+xml href={ICON_DATA_URI}>"
+        + f"<link rel=apple-touch-icon href={ICON_DATA_URI}>"
+        + '<meta name=theme-color content="#FF9500" media="(prefers-color-scheme: light)">'
+        + '<meta name=theme-color content="#1c1c1e" media="(prefers-color-scheme: dark)">'
+        + '<meta name=apple-mobile-web-app-title content="续火花">'
+        + '<meta name=apple-mobile-web-app-capable content=yes>'
+        f"<style>{CSS}</style></head><body>"
+        "<header><div class=inner><span class=brand>"
+        + f"<img class=logo src={ICON_DATA_URI} alt=\"\" width=26 height=26>"
+        + "续火花</span>"
+        + f"<span class=meta>上次触发 {last_trigger} · 下次 {next_elapse}</span></div></header>"
+        "<div class=wrap>"
+        '<div class=hero><p class=eyebrow>抖音火花</p>'
+        f"<h1>{_esc(_overall_lead(status))}</h1>"
+        f'<p class=lead>{_esc(status.get("schedule_text", ""))}</p></div>'
+        + flash_html
+        + '<section><h2>今晚的补跑时刻</h2><div class=ticks>' + "".join(tick_cards) + "</div>"
+        + '<p class=note>三个时刻任一成功即可；当天已完成后，后续时刻会直接跳过（不会重复发送）。</p></section>'
+        + '<section><h2>账号</h2><div class=cards>' + cards + "</div></section>"
+        + '<section><h2>添加账号</h2>'
+        + '<form class="row" method="post" action="/accounts/add">'
+        + f'<input type="hidden" name="nonce" value="{_esc(nonce)}">'
+        + f'<input type="hidden" name="digest" value="{_esc(digest)}">'
+        + '<input type="text" name="id" placeholder="账号 id，如 account3" autocomplete=off required>'
+        + '<label class=note style="margin:0"><input type="checkbox" name="make_env" value="1" checked> 同时生成 .env 模板</label>'
+        + "<button type=submit>添加</button></form>"
+        + '<p class=note>新账号默认<strong>停用</strong>，不会立刻参与发送。'
+        + "添加后还需要在服务器上为该账号<strong>扫码</strong>生成登录态 —— 面板不代做这件事。"
+        + "删除账号不会删除它的登录态与发送历史（避免同一天重复发送）。</p></section>"
+        + "<section><details><summary>识别日志（最近 "
+        + str(SCAN_LOG_TAIL) + " 行）</summary><pre>" + _esc(tail) + "</pre></details></section>"
+        + "<footer>面板可写范围仅限 <code>config/accounts.json</code>（可选新建 <code>.env.&lt;id&gt;</code>）；"
+        + "<code>storage_state/</code> 与 <code>artifacts/</code> 全程只读。<br>"
+        f'生成于 {_esc(_friendly_time(status.get("generated_at")))} · '
+        + "数据源：history.json · result.json · spark_scan.log · systemd timer</footer>"
+        + "</div></body></html>"
     )
-    parts.append(
-        '<div class=sub style="margin-top:18px">面板只读，不会发送任何消息。数据源：'
-        "artifacts/&lt;账号&gt;/history.json · result.json · config/tasks/&lt;账号&gt;.json</div>"
-    )
-    parts.append("</body></html>")
-    return "".join(parts)
 
 
 def render_text(status: dict) -> str:
@@ -294,6 +671,8 @@ def render_text(status: dict) -> str:
     ]
     if status.get("error"):
         lines.append(f"错误：{status['error']}")
+    for tick in status.get("ticks", []):
+        lines.append(f"  {tick['label']}  {tick['text']}")
     for view in status.get("accounts", []):
         today = view.get("today") or {}
         state_age = view["state_age_days"]
@@ -307,12 +686,187 @@ def render_text(status: dict) -> str:
             + (f" · 读取错误 {view['error']}" if view.get("error") else "")
         )
     return "\n".join(lines)
+# ── 账号写入（受控） ────────────────────────────────────────────────────────
+
+class PanelError(Exception):
+    """写操作失败。message 会原样显示给用户，必须是人话。"""
+
+
+def _accounts_path(root: Path) -> Path:
+    return root / "config" / "accounts.json"
+
+
+def _digest(path: Path) -> str:
+    """文件内容摘要，用于写入前的乐观并发校验。"""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def read_accounts_raw(root: Path) -> dict:
+    raw = read_json(_accounts_path(root))
+    if not isinstance(raw, dict) or not isinstance(raw.get("accounts"), list):
+        raise PanelError("config/accounts.json 结构不对（需要 {\"accounts\": [...]}）")
+    return raw
+
+
+def write_accounts_raw(root: Path, raw: dict, expect_digest: str | None = None) -> None:
+    """原子写 accounts.json。expect_digest 给了就先校验没被别人改过。"""
+    path = _accounts_path(root)
+    if expect_digest is not None and _digest(path) != expect_digest:
+        raise PanelError("配置在提交期间被改动过，请刷新页面后重试")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
+    handle, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".accounts.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(tmp_name, path)     # 同目录 rename 是原子的
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def validate_account_id(account_id: str) -> str:
+    """id 决定文件名，所以必须白名单化 —— 这样路径穿越在结构上不可能。"""
+    account_id = (account_id or "").strip()
+    if not ACCOUNT_ID_RE.match(account_id):
+        raise PanelError("账号 id 只能包含字母、数字、下划线和短横线，长度 1-32")
+    return account_id
+
+
+# 面板的 systemd 沙箱只放开 config/ 一个可写路径，所以新账号的 env 必须落在 config/ 下，
+# accounts.json 里的 env_file 也指向这里。（老账号的 .env.accountN 在项目根，照旧不动。）
+ENV_TEMPLATE = """# {account_id} —— 由面板生成，请补齐登录态路径
+DOUYIN_STORAGE_STATE=storage_state/{account_id}.json
+TASK_CONFIG=config/tasks/{account_id}.json
+HEADLESS=true
+TRACE=false
+"""
+
+
+def env_path_for(root: Path, account_id: str) -> Path:
+    return root / "config" / f".env.{account_id}"
+
+
+def env_rel_for(account_id: str) -> str:
+    return f"config/.env.{account_id}"
+
+
+def add_account(root: Path, account_id: str, make_env: bool, expect_digest: str | None) -> str:
+    account_id = validate_account_id(account_id)
+    raw = read_accounts_raw(root)
+    existing = {str(item.get("id")) for item in raw["accounts"] if isinstance(item, dict)}
+    if account_id in existing:
+        raise PanelError(f"账号 {account_id} 已存在")
+
+    raw["accounts"].append({
+        "id": account_id,
+        "enabled": False,               # 新增即停用：还没扫码，启用也跑不了
+        "env_file": env_rel_for(account_id),
+    })
+    write_accounts_raw(root, raw, expect_digest)
+
+    notes = [f"已添加 {account_id}（默认停用）"]
+    if make_env:
+        env_path = env_path_for(root, account_id)
+        if env_path.exists():
+            notes.append("env 已存在，未覆盖")
+        else:
+            try:
+                env_path.write_text(ENV_TEMPLATE.format(account_id=account_id), encoding="utf-8")
+                notes.append(f"已生成 {env_rel_for(account_id)}")
+            except OSError as exc:
+                notes.append(f"env 生成失败：{exc}")
+    notes.append("还需要扫码生成登录态，之后才能启用")
+    return "；".join(notes)
+
+
+def toggle_account(root: Path, account_id: str, expect_digest: str | None) -> str:
+    account_id = validate_account_id(account_id)
+    raw = read_accounts_raw(root)
+    for item in raw["accounts"]:
+        if isinstance(item, dict) and str(item.get("id")) == account_id:
+            item["enabled"] = not bool(item.get("enabled", True))
+            state = "启用" if item["enabled"] else "停用"
+            write_accounts_raw(root, raw, expect_digest)
+            if item["enabled"] and not (root / "storage_state" / f"{account_id}.json").is_file():
+                return f"已{state} {account_id}，但它还没有登录态 —— 下次运行会识别失败并跳过"
+            return f"已{state} {account_id}"
+    raise PanelError(f"找不到账号 {account_id}")
+
+
+def delete_account(root: Path, account_id: str, expect_digest: str | None) -> str:
+    """只从 accounts.json 移除。绝不删 storage_state / artifacts / tasks。"""
+    account_id = validate_account_id(account_id)
+    raw = read_accounts_raw(root)
+    target = next((item for item in raw["accounts"]
+                   if isinstance(item, dict) and str(item.get("id")) == account_id), None)
+    if target is None:
+        raise PanelError(f"找不到账号 {account_id}")
+
+    # 当天还有没发完的人时拒绝删除 —— 否则"以为删了"，但那些人的火花就断了。
+    task_path = root / "config" / "tasks" / f"{account_id}.json"
+    if task_path.is_file():
+        try:
+            task = read_json(task_path)
+            history = read_json(root / "artifacts" / account_id / "history.json")
+            task_id = str(task.get("task_id", "daily-streak"))
+            today = datetime.now(ZoneInfo(SPARK_TZ)).date().isoformat()
+            pending = []
+            for entry in task.get("targets", []):
+                name = str(entry.get("name", ""))
+                prefix = f"{task_id}:{today}:{name}:"
+                if name and not any(key.startswith(prefix) for key in history):
+                    pending.append(name)
+            if pending:
+                # 必须报出具体是谁 —— 只说"还有 1 人"，用户没法判断该怎么做。
+                shown = "、".join(pending[:5]) + ("…" if len(pending) > 5 else "")
+                raise PanelError(
+                    f"{account_id} 今天还有 {len(pending)} 人未发送（{shown}），先别删 —— "
+                    f"删了这些人今天的火花会断。等它们跑完，或改用「停用」。"
+                )
+        except PanelError:
+            raise
+        except Exception:
+            pass    # 读不出来就不拦（宁可放过，也不因为解析问题挡住用户）
+
+    raw["accounts"] = [item for item in raw["accounts"]
+                       if not (isinstance(item, dict) and str(item.get("id")) == account_id)]
+    write_accounts_raw(root, raw, expect_digest)
+    return f"已删除 {account_id}（登录态与发送历史保留，以防重复发送）"
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
 
+# 一次性 nonce：GET 时发放，POST 时消费。防 CSRF —— 浏览器会自动带上 Basic 凭据，
+# 所以「凭据够用」不等于「请求可信」。写操作一律 POST，且必须带未经使用的 nonce。
+_NONCES: dict[str, float] = {}
+_NONCE_LOCK = threading.Lock()
+
+
+def issue_nonce() -> str:
+    token = secrets.token_urlsafe(24)
+    with _NONCE_LOCK:
+        if len(_NONCES) > NONCE_STORE_MAX:
+            for stale in sorted(_NONCES, key=_NONCES.get)[:NONCE_STORE_MAX // 2]:
+                _NONCES.pop(stale, None)
+        _NONCES[token] = datetime.now().timestamp()
+    return token
+
+
+def consume_nonce(token: str) -> bool:
+    with _NONCE_LOCK:
+        return _NONCES.pop(token or "", None) is not None
+
+
 class Handler(BaseHTTPRequestHandler):
     root = PROJECT_ROOT
+    server_version = "douyin-panel"
 
     def _authorized(self) -> bool:
         token = os.environ.get("PANEL_TOKEN", "").strip()
@@ -320,50 +874,107 @@ class Handler(BaseHTTPRequestHandler):
             return True
         header = self.headers.get("Authorization", "")
         if header.startswith("Bearer "):
-            return header[7:].strip() == token
+            return secrets.compare_digest(header[7:].strip(), token)
         if header.startswith("Basic "):
             try:
                 decoded = base64.b64decode(header[6:]).decode("utf-8", "replace")
             except Exception:
                 return False
-            return decoded.split(":", 1)[-1] == token
+            return secrets.compare_digest(decoded.split(":", 1)[-1], token)
         return False
 
-    def _send(self, code: int, content_type: str, body: str) -> None:
+    def _send(self, code: int, content_type: str, body: str, extra: dict | None = None) -> None:
         payload = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(payload)
 
+    def _redirect(self, location: str, flash: tuple[str, str]) -> None:
+        # 303 让浏览器改回 GET，刷新不会重复提交。
+        from urllib.parse import quote
+        separator = "&" if "?" in location else "?"
+        self._send(303, "text/plain", "", {
+            "Location": f"{location}{separator}f={flash[0]}&m={quote(flash[1])}",
+        })
+
+    def _unauthorized(self) -> None:
+        self._send(401, "text/plain", "需要鉴权", {"WWW-Authenticate": 'Basic realm="douyin-spark"'})
+
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
-        if path == "/healthz":  # 给 systemd / 探活用，不含业务数据
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/healthz":      # 给 systemd / 探活用，不含业务数据，也不需要鉴权
             self._send(200, "text/plain", "ok")
             return
         if not self._authorized():
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="douyin-spark"')
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._unauthorized()
             return
         try:
             status = build_status(self.root)
-        except Exception as exc:  # 读不出也要看得见，而不是白屏
+        except Exception as exc:    # 读不出也要看得见，而不是白屏
             self._send(500, "text/plain", f"面板读取出错：{type(exc).__name__}: {exc}")
             return
+        query = parse_qs(parsed.query)
+        flash = None
+        if query.get("m"):
+            flash = (query.get("f", ["ok"])[0], query["m"][0])
         if path == "/api/status":
             self._send(200, "application/json", json.dumps(status, ensure_ascii=False, indent=2))
         elif path in ("/", "/index.html"):
-            self._send(200, "text/html", render_html(status))
+            self._send(200, "text/html", render_html(status, nonce=issue_nonce(), flash=flash))
         else:
             self._send(404, "text/plain", "not found")
 
+    def do_POST(self) -> None:
+        if not self._authorized():
+            self._unauthorized()
+            return
+        path = urlparse(self.path).path
+        routes = {
+            "/accounts/add": add_account,
+            "/accounts/toggle": toggle_account,
+            "/accounts/delete": delete_account,
+        }
+        handler = routes.get(path)
+        if handler is None:
+            self._send(404, "text/plain", "not found")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 8192:
+                raise PanelError("请求体异常")
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+            if not consume_nonce(form.get("nonce", [""])[0]):
+                raise PanelError("表单已过期或被重复提交，请刷新页面后重试")
+            account_id = form.get("id", [""])[0]
+            # digest 来自**页面渲染时**，不是现在现算 —— 否则窗口只有微秒级，等于没校验。
+            # 另一个标签页先改过配置的话，这里的比对就会失败并让用户刷新重试。
+            digest = form.get("digest", [""])[0] or None
+            if path == "/accounts/add":
+                message = handler(self.root, account_id, bool(form.get("make_env")), digest)
+            else:
+                message = handler(self.root, account_id, digest)
+        except PanelError as exc:
+            self._redirect("/", ("err", str(exc)))
+            return
+        except Exception as exc:
+            self._redirect("/", ("err", f"操作失败：{type(exc).__name__}: {exc}"))
+            return
+        self._redirect("/", ("ok", message))
+
+    def log_message(self, fmt, *args):     # 默认会往 stderr 打每一行请求，太吵
+        pass
+
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="抖音续火花只读面板")
+    parser = argparse.ArgumentParser(description="抖音续火花面板")
     parser.add_argument("--root", default=str(PROJECT_ROOT), help="项目根目录（默认脚本上级）")
     parser.add_argument("--host", default=os.environ.get("PANEL_BIND", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PANEL_PORT", "8799")))
@@ -375,14 +986,16 @@ def main() -> int:
         print(render_text(build_status(root)))
         return 0
 
+    # 公网监听时必须设 token：history.json 与 spark_scan.log 里是好友真实昵称，
+    # 而且这个面板能改账号配置 —— 不能裸奔。
     if args.host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("PANEL_TOKEN", "").strip():
-        print("拒绝启动：监听非回环地址必须设 PANEL_TOKEN（history.json 含好友真实昵称）。", file=sys.stderr)
+        print("拒绝启动：监听非回环地址必须设 PANEL_TOKEN。", file=sys.stderr)
         return 2
 
     Handler.root = root
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     auth = "token" if os.environ.get("PANEL_TOKEN", "").strip() else "none(loopback)"
-    print(f"[panel] http://{args.host}:{args.port} root={root} auth={auth}")
+    print(f"[panel] http://{args.host}:{args.port} root={root} auth={auth}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

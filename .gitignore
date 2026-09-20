@@ -1,5 +1,11 @@
 .env
 .env.account*
+# 面板新增账号把 env 放在 config/ 下（沙箱只放开 config/）。
+# 通配所有 id，避免 id 不以 account 开头时把凭据收进 git。
+config/.env.*
+
+# 运维交接文档：含服务器 IP 与真实好友昵称。本地留着即可，不进版本库。
+HANDOVER.md
 .env.panel
 !.env.account.example
 .venv/
