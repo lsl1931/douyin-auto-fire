@@ -12,7 +12,8 @@ from __future__ import annotations
   - 时间（如 `12:36`）/ 在线状态     -> 不发
 
 安全约束（不要绕过）：
-  - EXCLUDED_FRIENDS 里的人即使被识别到也不续。
+  - 排除名单由 EXCLUDED_FRIENDS 环境变量提供（逗号分隔），命中的人即使被识别到也不续。
+    名单走配置而不是写进源码 —— 好友昵称是真实数据，不该固化在代码里。
   - 宁漏勿错：抓取异常 / 列表为空 / 识别为 0 时，保留旧名单并**中止发送**（退出码 1）。
   - 双账号登录态 SHA256 去重：两个账号共用同一登录态时拒绝发送（退出码 1）。
     此防御为 2026-09 的真实事故而设——account2 误用主号副本导致同一批人收到重复消息。
@@ -40,9 +41,18 @@ from app.browser import open_douyin, open_private_messages
 from app.config import ConfigError, load_settings
 
 # ── 排除名单 ─────────────────────────────────────────────────────────────────
-# 动态识别到也不续。增减排除的人直接改这个集合；改 config 里的 targets 没用，
-# 每次运行都会被识别结果覆盖。
-EXCLUDED_FRIENDS: set[str] = {"大口吃薯角"}
+# 动态识别到也不续。改 config 里的 targets 没用 —— 每次运行都会被识别结果覆盖，
+# 所以名单只能从运行环境读：环境变量 EXCLUDED_FRIENDS，逗号分隔。
+#
+# 刻意**不写死在源码里**：好友昵称是真实数据，一旦进源码就会跟着 git 历史走，
+# 以后想公开仓库就得重写历史。env 文件本来就在 .gitignore 里。
+#
+# ⚠️ 必须运行时读，不能写成模块级 os.environ —— 那会在 import 时求值，
+# 早于 scan_account() 里的 load_dotenv，永远读到空集合（静默失效）。
+def excluded_friends() -> set[str]:
+    """从 EXCLUDED_FRIENDS 环境变量解析排除名单（逗号分隔，忽略空白）。"""
+    raw = os.environ.get("EXCLUDED_FRIENDS", "")
+    return {name.strip() for name in raw.split(",") if name.strip()}
 
 SCAN_LOG_NAME = "spark_scan.log"
 DEFAULT_TASK_ID = "daily-streak"
@@ -285,12 +295,14 @@ async def scan_account(account) -> tuple[list[str], list[str]]:
 
     friends: list[str] = []
     logs: list[str] = [f"[{account.id}] 抓取到 {len(chats)} 个会话"]
+    # 环境变量只读一次，别放进循环里逐行重复读。
+    exclusions = excluded_friends()
     for chat in chats:
         name = chat["name"]
         is_spark, reason = classify_chat(chat)
         if not is_spark:
             continue
-        if name in EXCLUDED_FRIENDS:
+        if name in exclusions:
             logs.append(f"[{account.id}] 排除 {name}（EXCLUDED_FRIENDS）：{reason}")
             continue
         friends.append(name)
@@ -301,13 +313,73 @@ async def scan_account(account) -> tuple[list[str], list[str]]:
     return friends, logs
 
 
+
+# ── 补跑早退 ────────────────────────────────────────────────────────────────
+# timer 在 21:00 / 22:00 / 23:00 各触发一次；第一次跑完后两次没有活干。
+# 早退是为了不让每次补跑都白开 4 轮浏览器会话（纯给风控送素材），不是为了省时间。
+#
+# 判定必须**失败开放**：只要有任何一步说不准（配置读不到、history 损坏、时区未知），
+# 就返回 True 让它照常跑完整流程，由既有的「宁漏勿错」逻辑兜底。
+# 早退失败最多多跑一轮；误早退是**当天漏发**，代价不对称。
+
+
+def account_run_pending(account) -> bool:
+    """该账号当天是否还有没处理完的目标。任何不确定都返回 True（照常运行）。
+
+    刻意复用 load_settings / load_task / app.main._message_id —— 早退和真正发送必须
+    对「同一条消息」算出同一个 key，重实现 hash 是静默失效的经典来源。
+    """
+    from app.account_runner import account_env
+    from app.config import load_settings, load_task
+    from app.history import History
+    from app.main import _message_id
+
+    try:
+        with account_env(
+            PROJECT_ROOT / account.env_file,
+            defaults={"ARTIFACTS_DIR": f"artifacts/{account.id}"},
+        ):
+            settings = load_settings(None)
+            task = load_task(settings)
+            history = History(settings.artifacts_dir / "history.json")
+            run_date = history.run_date(task.timezone)
+
+            for target in task.targets:
+                for index, message in enumerate(target.messages):
+                    key = history.key(task.task_id, run_date, target.name, _message_id(index, message))
+                    if not history.contains(key):
+                        return True
+        return False
+    except Exception as exc:
+        print(f"账号 {account.id}: 无法判断当天是否已完成（{exc}），照常运行。", file=sys.stderr)
+        return True
+
+
+def all_accounts_done(accounts) -> bool:
+    """所有账号当天都已完成 —— 补跑时直接退出，一个浏览器都不开。"""
+    return all(not account_run_pending(account) for account in accounts)
+
 async def amain(dry_run: bool) -> int:
+    # 运行标记：必须写在**任何浏览器动作之前**，且必须写。
+    # 面板靠它区分「卡在浏览器启动」与「这一时刻根本没触发」—— 两者在日志里
+    # 都是零记录，只靠后面的识别行无法分辨（2026-09-20 21:00 那次就是卡死）。
+    _append_scan_log([f"[run] 开始（pid={os.getpid()}，dry_run={dry_run}）"])
+
     accounts = load_accounts()
     if accounts is None:
         print("没有 config/accounts.json，本脚本要求多账号模式；请先配置。")
         return 2
     if not accounts:
         print("没有启用任何账号，本次任务跳过")
+        return 0
+
+    # 补跑早退：当天已全部完成时直接退出，不开任何浏览器。
+    # 放在登录态检查之前，因为那道检查本身就要开浏览器读昵称，比早退贵得多。
+    # dry-run 不早退 —— 用户显式要诊断时应该拿到完整输出。
+    if not dry_run and all_accounts_done(accounts):
+        line = f"[跳过] 当天目标已全部处理完成，不开浏览器。"
+        _append_scan_log([line])
+        print(line)
         return 0
 
     # 发送前的两道登录态检查。都只在真的可能要发送时才有意义，

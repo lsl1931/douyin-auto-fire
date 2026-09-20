@@ -9,14 +9,28 @@ User=douyin-spark
 Group=douyin-spark
 WorkingDirectory=/tools/douyin-spark
 Environment=HEADLESS=true
+# Playwright 自带浏览器不在默认位置（/root 下普通用户读不到），显式指向项目内副本。
+# 不要设 BROWSER_PATH：设了会退回 EPEL chromium 133，与 playwright 1.60 不兼容（聊天面板加载不出来）。
+Environment=PLAYWRIGHT_BROWSERS_PATH=/tools/douyin-spark/.browsers
+# HOME 指向项目内可写目录；配合下面的 ReadWritePaths，让 Chromium 的 cache/config 有地方落盘。
+Environment=HOME=/tools/douyin-spark
+# 明确给 Chromium 的运行时目录，避免它去写受保护路径导致偶发卡顿。
+Environment=XDG_CACHE_HOME=/tools/douyin-spark/.runtime/cache
+Environment=XDG_CONFIG_HOME=/tools/douyin-spark/.runtime/config
+Environment=XDG_DATA_HOME=/tools/douyin-spark/.runtime/data
+Environment=TMPDIR=/tools/douyin-spark/.runtime/tmp
+ExecStartPre=/bin/mkdir -p /tools/douyin-spark/.runtime/cache /tools/douyin-spark/.runtime/config /tools/douyin-spark/.runtime/data /tools/douyin-spark/.runtime/tmp
 ExecStart=/tools/douyin-spark/.venv/bin/python scripts/run_spark.py
-TimeoutStartSec=45min
+# 20min 上界（原 45min）：健康的一次实测只要 1~2 分钟，20min 足够；
+# 缩短是为了让 21:00 那次最晚 21:20 死掉，22:00 的补跑才有机会接上。
+# 注意必须 > app/history.py 的 STALE_LOCK_SECONDS 才能避免锁被误抢。
+TimeoutStartSec=20min
 NoNewPrivileges=true
-PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-# run_spark.py 要把识别结果写回 config/tasks/，产物写 artifacts/，其余一律只读。
-ReadWritePaths=/tools/douyin-spark/artifacts /tools/douyin-spark/config
+# 必须给 /tmp 写权限：Chromium 多进程靠 /tmp 通信，且 playwright 在此建 profile/artifacts。
+# 不要开 PrivateTmp：私有 /tmp 会让 Chromium 子进程通信失效，页面加载卡到超时（实测 45s+）。
+ReadWritePaths=/tools/douyin-spark/artifacts /tools/douyin-spark/config /tools/douyin-spark/.runtime /tmp
 
 [Install]
 WantedBy=multi-user.target
