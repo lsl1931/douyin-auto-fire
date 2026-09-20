@@ -48,18 +48,34 @@ async def _first_present_row(page):
     return None, None
 
 
-async def fetch_chats(page) -> list[dict]:
-    """读取聊天列表，返回 [{name, lines, raw}]。
+# 会话列表是虚拟滚动：DOM 里只保留可见区域的行，底部会话必须滚动才会渲染。
+# 不滚动就会漏人——实测 account1 首屏只有 16 行，滚到底共 25 行，其中火花好友 18 个，
+# 底部的「二十」「小帅」两个火花好友因此长期漏续。
+SCROLL_STEP_PX = 350
+MAX_SCROLL_STEPS = 80
 
-    name 取行文本第一行；lines 保留全部行，识别规则在 run_spark.py 里判断，
-    这样识别策略变化时不必改抓取层。
-    """
-    selector, rows = await _first_present_row(page)
-    if rows is None:
-        return []
+# 从首个会话行向上找可滚动祖先并滚动。用 scrollHeight/clientHeight 判断，
+# 不依赖具体类名（类名会随抖音改版变化）。找不到可滚动祖先时返回 None。
+_SCROLL_JS = """(dy) => {
+  const first = document.querySelector('[data-e2e="conversation-item"]');
+  if (!first) return null;
+  let node = first.parentElement;
+  while (node) {
+    if (node.scrollHeight > node.clientHeight + 20) {
+      const before = node.scrollTop;
+      node.scrollTop = before + dy;
+      return {before: before, after: node.scrollTop, max: node.scrollHeight - node.clientHeight};
+    }
+    node = node.parentElement;
+  }
+  return null;
+}"""
 
+
+async def _read_rows(page, selector: str) -> list[dict]:
+    """读取当前 DOM 中可见的会话行。"""
+    rows = page.locator(selector)
     chats: list[dict] = []
-    seen: set[str] = set()
     for index in range(await rows.count()):
         row = rows.nth(index)
         try:
@@ -73,12 +89,43 @@ async def fetch_chats(page) -> list[dict]:
         lines = [line.strip() for line in raw.splitlines() if line.strip()]
         if not lines:
             continue
-        name = lines[0]
-        if name in seen:
-            continue
-        seen.add(name)
-        chats.append({"name": name, "lines": lines, "raw": raw, "selector": selector})
+        chats.append({"name": lines[0], "lines": lines, "raw": raw, "selector": selector})
     return chats
+
+
+async def fetch_chats(page) -> list[dict]:
+    """读取聊天列表（含滚动加载），返回 [{name, lines, raw}]。
+
+    name 取行文本第一行；lines 保留全部行，识别规则在 run_spark.py 里判断，
+    这样识别策略变化时不必改抓取层。
+    """
+    selector, rows = await _first_present_row(page)
+    if rows is None:
+        return []
+
+    chats: dict[str, dict] = {}
+    stagnant = 0
+    at_bottom = 0
+    for _ in range(MAX_SCROLL_STEPS):
+        before = len(chats)
+        for chat in await _read_rows(page, selector):
+            chats.setdefault(chat["name"], chat)
+        stagnant = 0 if len(chats) > before else stagnant + 1
+
+        state = await page.evaluate(_SCROLL_JS, SCROLL_STEP_PX)
+        if state is None:
+            break  # 列表不可滚动，读一遍就够了
+        # 触底后不立刻停：虚拟列表在触底时会再补渲染一批，多等两轮确认没有新行。
+        if state["after"] >= state["max"] - 1:
+            at_bottom += 1
+            if at_bottom >= 3 and stagnant >= 2:
+                break
+        else:
+            at_bottom = 0
+        if stagnant >= 4:
+            break  # 连续多轮没有新行，判定收敛
+        await page.wait_for_timeout(500)
+    return list(chats.values())
 
 
 async def _main(env_file: str | None) -> int:
