@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -22,6 +23,20 @@ from app.selectors import (
 
 
 LOGGER = logging.getLogger("douyin_sender")
+
+# 浏览器启动会**间歇性**挂起：进程活着、日志零输出，只能等 systemd 的 20min 上界把
+# 整个 tick 砍掉，补跑窗口一起陪葬（2026-09-20 / 09-27 生产实测）。给启动的每一步
+# 设上限，把「挂死」降级成普通异常 —— 调用方按既有语义记为该账号失败，后续账号照跑。
+# 健康时每步 15~40s（2026-09-21 / 25 / 27 实测），120s 留了 3 倍余量。
+BROWSER_STEP_TIMEOUT_SECONDS = 120
+
+
+async def _browser_step(awaitable, what: str, timeout: float = BROWSER_STEP_TIMEOUT_SECONDS):
+    """浏览器启动的单步上界；超时抛 TimeoutError（走普通异常路径）。"""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"{what} 超过 {timeout:.0f}s 未完成，判定为浏览器启动挂起") from exc
 
 
 class AuthenticationError(RuntimeError):
@@ -80,7 +95,7 @@ async def open_douyin(settings: Settings) -> AsyncIterator[BrowserSession]:
         launch_args = {"headless": settings.headless}
         if settings.browser_path:
             launch_args["executable_path"] = settings.browser_path
-        browser = await playwright.chromium.launch(**launch_args)
+        browser = await _browser_step(playwright.chromium.launch(**launch_args), "启动 Chromium")
 
         context_args = {"viewport": {"width": 1440, "height": 1000}, "locale": "zh-CN"}
         if settings.storage_state:
@@ -88,14 +103,14 @@ async def open_douyin(settings: Settings) -> AsyncIterator[BrowserSession]:
             if not isinstance(state, dict):
                 raise ConfigError("DOUYIN_STORAGE_STATE 必须是 JSON 对象")
             context_args["storage_state"] = state
-        context = await browser.new_context(**context_args)
+        context = await _browser_step(browser.new_context(**context_args), "创建浏览器上下文")
         if not settings.storage_state and settings.cookie:
             cookies = parse_auth_json(settings.cookie, "DOUYIN_COOKIE")
             if not isinstance(cookies, list):
                 raise ConfigError("DOUYIN_COOKIE 必须是 Cookie 数组")
             await context.add_cookies(_normalize_cookies(cookies))
 
-        page = await context.new_page()
+        page = await _browser_step(context.new_page(), "创建页面")
         if settings.trace:
             await context.tracing.start(screenshots=True, snapshots=True, sources=False)
         yield BrowserSession(page=page, context=context)

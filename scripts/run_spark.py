@@ -59,6 +59,14 @@ DEFAULT_TASK_ID = "daily-streak"
 # 列表渲染等待。
 LIST_SETTLE_MS = 2_500
 
+# 浏览器动作的兜底上界（秒）。没有上界时，一次偶发挂起会让 systemd 在 20min 砍掉整个
+# tick，连补跑窗口一起吞掉（2026-09-27 三连挂就是这么丢掉 account2 的）；有上界则降级
+# 成「本账号失败」，同一 tick 的后续账号照跑。
+# 健康耗时：昵称检查 ~20-90s、识别 ~75s、一次发送 100-450s（18 人实测 442s）。
+NICKNAME_TIMEOUT_SECONDS = 120
+SCAN_TIMEOUT_SECONDS = 240
+SEND_TIMEOUT_SECONDS = 900
+
 
 def _load_fetch_chats():
     """延迟导入 list_friends，避免 check_webhook 之类的旁路副作用。"""
@@ -229,7 +237,15 @@ async def check_accounts_distinct(accounts) -> str | None:
         state = PROJECT_ROOT / "storage_state" / f"{account.id}.json"
         if not state.is_file():
             continue
-        name = await _own_nickname(state)
+        try:
+            name = await asyncio.wait_for(_own_nickname(state), timeout=NICKNAME_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            # 「读不到名字不阻断」的既有语义同样适用于挂起。
+            print(
+                f"账号 {account.id}: 昵称检查超过 {NICKNAME_TIMEOUT_SECONDS}s 未返回，跳过该检查。",
+                file=sys.stderr,
+            )
+            continue
         if not name:
             continue
         if name in seen:
@@ -313,6 +329,16 @@ async def scan_account(account) -> tuple[list[str], list[str]]:
     return friends, logs
 
 
+async def _scan_account_bounded(account) -> tuple[list[str], list[str]]:
+    """给识别阶段加上界；挂起时抛普通异常，由调用方按「单账号失败」隔离。"""
+    try:
+        return await asyncio.wait_for(scan_account(account), timeout=SCAN_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        raise ConfigError(
+            f"识别阶段超过 {SCAN_TIMEOUT_SECONDS}s 未完成（判定为浏览器启动挂起），本账号跳过"
+        ) from None
+
+
 
 # ── 补跑早退 ────────────────────────────────────────────────────────────────
 # timer 在 21:00 / 22:00 / 23:00 各触发一次；第一次跑完后两次没有活干。
@@ -355,10 +381,6 @@ def account_run_pending(account) -> bool:
         return True
 
 
-def all_accounts_done(accounts) -> bool:
-    """所有账号当天都已完成 —— 补跑时直接退出，一个浏览器都不开。"""
-    return all(not account_run_pending(account) for account in accounts)
-
 async def amain(dry_run: bool) -> int:
     # 运行标记：必须写在**任何浏览器动作之前**，且必须写。
     # 面板靠它区分「卡在浏览器启动」与「这一时刻根本没触发」—— 两者在日志里
@@ -373,14 +395,31 @@ async def amain(dry_run: bool) -> int:
         print("没有启用任何账号，本次任务跳过")
         return 0
 
-    # 补跑早退：当天已全部完成时直接退出，不开任何浏览器。
+    # 补跑早退：当天已完成的账号逐个跳过，一个浏览器都不开。
     # 放在登录态检查之前，因为那道检查本身就要开浏览器读昵称，比早退贵得多。
-    # dry-run 不早退 —— 用户显式要诊断时应该拿到完整输出。
-    if not dry_run and all_accounts_done(accounts):
-        line = f"[跳过] 当天目标已全部处理完成，不开浏览器。"
-        _append_scan_log([line])
-        print(line)
-        return 0
+    # 必须**按账号**而不是「全部完成才早退」：2026-09-27 的教训是 account1 21:00
+    # 就跑完了，22:00 的补跑仍把它送进发送流程，它的浏览器一挂，account2 的补跑窗口
+    # 就没了。dry-run 不早退 —— 用户显式要诊断时应该拿到完整输出。
+    if not dry_run:
+        pending = []
+        skipped_ids: list[str] = []
+        for account in accounts:
+            if account_run_pending(account):
+                pending.append(account)
+            else:
+                skipped_ids.append(account.id)
+        if not pending:
+            line = f"[跳过] 当天目标已全部处理完成，不开浏览器。"
+            _append_scan_log([line])
+            print(line)
+            return 0
+        if skipped_ids:
+            # 刻意不用 [跳过] 前缀：面板按它判定「整个 tick 早退」，
+            # 而这行只表示单个账号被跳过，本 tick 还要跑其它账号。
+            line = f"[跳过账号] {'、'.join(skipped_ids)} 当天已完成，本次不跑。"
+            _append_scan_log([line])
+            print(line)
+        accounts = pending
 
     # 发送前的两道登录态检查。都只在真的可能要发送时才有意义，
     # 所以放在 dry-run 也照跑——dry-run 正是用来提前暴露这个问题的。
@@ -400,7 +439,7 @@ async def amain(dry_run: bool) -> int:
     planned: list[tuple[object, list[str]]] = []
     for account in accounts:
         try:
-            friends, logs = await scan_account(account)
+            friends, logs = await _scan_account_bounded(account)
         except Exception as exc:
             # 单个账号失败（登录失效、环境文件缺失、页面改版…）只隔离该账号，
             # 不拖垮其它账号——否则 account1 没扫码会让 account2 永远不发。
@@ -453,7 +492,14 @@ async def _send_accounts(accounts, dry_run: bool = False) -> int:
                 settings = load_settings(None)
                 _configure_logging(settings.artifacts_dir, label=account.id, reset=True)
                 with run_lock(settings.artifacts_dir / "run.lock"):
-                    code = await run(dry_run=dry_run)
+                    try:
+                        code = await asyncio.wait_for(
+                            run(dry_run=dry_run), timeout=SEND_TIMEOUT_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        raise TimeoutError(
+                            f"发送阶段超过 {SEND_TIMEOUT_SECONDS}s 未完成（疑似浏览器挂起）"
+                        ) from None
             summary.append((account.id, "success" if code == 0 else "failed"))
         except Exception as exc:
             summary.append((account.id, "failed"))
