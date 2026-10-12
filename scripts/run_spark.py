@@ -32,6 +32,7 @@ import os
 import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +43,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.accounts import load_accounts
 from app.browser import open_douyin, open_private_messages
 from app.config import ConfigError, load_settings
+from app.roster import RosterError, effective, load_roster
 
 LOGGER = logging.getLogger("douyin_sender")
 
@@ -382,8 +384,68 @@ def write_task_config(task_path: Path, friends: list[str]) -> None:
     task_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-async def scan_account(account) -> tuple[list[str], list[str]]:
-    """返回 (火花好友名单, 日志行)。抓取失败抛异常，由调用方按「宁漏勿错」处理。"""
+def write_scan_snapshot(root: Path, account, outcome: ScanOutcome) -> Path:
+    """把本次识别结果落盘给面板看（识别层 artifacts/<id>/scan.json）。
+
+    写入者只能是 run_spark：面板的 systemd 沙箱里 artifacts/ 是**只读**的（刻意如此，
+    面板能改 history.json 就等于能造出重复发送）。原子写，避免面板读到半份 JSON。
+    """
+    path = root / "artifacts" / account.id / "scan.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "v": 2,
+        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "account": account.id,
+        "roster": outcome.detail,
+        "identified": outcome.identified,
+        "excluded_env": sorted(outcome.legacy_excluded),
+    }
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+    return path
+
+
+@dataclass
+class ScanOutcome:
+    """一次识别阶段的完整产物。
+
+    `friends` 是**旧契约**（已按 EXCLUDED_FRIENDS 过滤），保留它是为了不破坏既有调用点；
+    策略层要的是 `identified`（未过滤）+ `legacy_excluded`，这样 effective() 才能把
+    「roster 排除」和「环境变量排除」放在同一处裁决，而不是两处各教一遍。
+    """
+
+    friends: list[str]                 # 过滤后：可以进 tasks 的候选
+    identified: list[str]              # 本次识别到的全部火花好友（未按 env 过滤）
+    detail: list[dict]                 # 与 identified 同序：[{name, reason, duplicate}]
+    legacy_excluded: set[str]          # 被 EXCLUDED_FRIENDS 命中的人
+    logs: list[str]                    # 识别阶段的日志行
+
+
+def parse_scan_payload(payload: dict) -> ScanOutcome:
+    """解析 worker 回传的识别结果。
+
+    v2（本机）带 identified / roster / excluded；v1（老 worker）只有 friends + logs ——
+    这里做兼容回退，灰度期间新旧混跑都不会炸。
+    """
+    friends = [str(name) for name in (payload.get("friends") or [])]
+    identified = [str(name) for name in (payload.get("identified") or friends)]
+    detail = [item for item in (payload.get("roster") or []) if isinstance(item, dict)]
+    if not detail:
+        detail = [{"name": name, "reason": "", "duplicate": False} for name in identified]
+    legacy = {str(name) for name in (payload.get("excluded") or [])}
+    logs = [str(line) for line in (payload.get("logs") or [])]
+    return ScanOutcome(
+        friends=friends,
+        identified=identified,
+        detail=detail,
+        legacy_excluded=legacy,
+        logs=logs,
+    )
+
+
+async def scan_account_detail(account) -> ScanOutcome:
+    """抓一次聊天列表，返回完整识别产物。抓取失败抛异常，由调用方按「宁漏勿错」处理。"""
     from app.account_runner import account_env
 
     env_path = PROJECT_ROOT / account.env_file
@@ -406,7 +468,10 @@ async def scan_account(account) -> tuple[list[str], list[str]]:
         if not chats:
             raise ConfigError(f"账号 {account.id}: 聊天列表为空，可能是登录失效或页面改版")
 
+        identified: list[str] = []
+        detail: list[dict] = []
         friends: list[str] = []
+        legacy_excluded: set[str] = set()
         logs: list[str] = [f"[{account.id}] 抓取到 {len(chats)} 个会话"]
         # 环境变量只读一次，别放进循环里逐行重复读。
         exclusions = excluded_friends()
@@ -424,20 +489,43 @@ async def scan_account(account) -> tuple[list[str], list[str]]:
             is_spark, reason = classify_chat(chat)
             if not is_spark:
                 continue
-            if name in exclusions:
-                logs.append(f"[{account.id}] 排除 {name}（EXCLUDED_FRIENDS）：{reason}")
+            if name in identified:
                 continue
-            if name in friends:
+            identified.append(name)
+            detail.append(
+                {"name": name, "reason": reason, "duplicate": bool(chat.get("duplicate_name"))}
+            )
+            if name in exclusions:
+                # 环境变量命中的行在这里记录（带判定依据）；策略层不再重复刷屏。
+                legacy_excluded.add(name)
+                logs.append(f"[{account.id}] 排除 {name}（EXCLUDED_FRIENDS）：{reason}")
                 continue
             friends.append(name)
             logs.append(f"[{account.id}] 续火 {name}：{reason}")
 
-        if not friends:
+        # 「一个火花好友都没识别到」按 identified 判：全部被排除属于**策略**问题，
+        # 交给调用方的 effective() 决定要不要发，不该在这里当成抓取失败。
+        if not identified:
             raise ConfigError(f"账号 {account.id}: 识别到 0 个火花好友，保留旧名单并中止")
-    return friends, logs
+    return ScanOutcome(
+        friends=friends,
+        identified=identified,
+        detail=detail,
+        legacy_excluded=legacy_excluded,
+        logs=logs,
+    )
 
 
-async def _scan_account_bounded(account) -> tuple[list[str], list[str]]:
+async def scan_account(account) -> tuple[list[str], list[str]]:
+    """兼容旧契约：返回 (已按 EXCLUDED_FRIENDS 过滤的名单, 日志行)。
+
+    保留它是为了不打断 CLI 与既有测试；run_spark 内部走 scan_account_detail()。
+    """
+    outcome = await scan_account_detail(account)
+    return outcome.friends, outcome.logs
+
+
+async def _scan_account_bounded(account) -> ScanOutcome:
     """识别阶段的真上界：独立子进程 + 超时 kill 进程组，超时后重试一次。
 
     线上实测（2026-09-28/29）：21:00 的第一轮扫描经常整轮超时，而紧随其后的新
@@ -465,7 +553,7 @@ async def _scan_account_bounded(account) -> tuple[list[str], list[str]]:
     if code != 0:
         raise ConfigError(f"识别失败（exit={code}）：{_worker_error_message(out, err)}")
     payload = _parse_worker_json(out, "识别结果")
-    return list(payload.get("friends") or []), list(payload.get("logs") or [])
+    return parse_scan_payload(payload)
 
 
 
@@ -571,41 +659,68 @@ async def amain(dry_run: bool) -> int:
         return 1
 
     all_logs: list[str] = []
-    planned: list[tuple[object, list[str]]] = []
+    planned: list[tuple[object, ScanOutcome]] = []
     for account in accounts:
         try:
-            friends, logs = await _scan_account_bounded(account)
+            outcome = await _scan_account_bounded(account)
         except Exception as exc:
             # 单个账号失败（登录失效、环境文件缺失、页面改版…）只隔离该账号，
             # 不拖垮其它账号——否则 account1 没扫码会让 account2 永远不发。
             all_logs.append(f"[{account.id}] 识别失败，本账号跳过：{exc}")
             LOGGER.warning("账号 %s 识别失败，跳过该账号：%s", account.id, exc)
             continue
-        all_logs.extend(logs)
+        all_logs.extend(outcome.logs)
         all_logs.append(
-            f"[{account.id}] 识别到 {len(friends)} 个火花好友: " + ", ".join(friends)
+            f"[{account.id}] 识别到 {len(outcome.identified)} 个火花好友: "
+            + ", ".join(outcome.identified)
         )
-        planned.append((account, friends))
-
-    _append_scan_log(all_logs)
+        planned.append((account, outcome))
 
     if not planned:
+        _append_scan_log(all_logs)
         print("没有任何账号识别成功，本次不发送。", file=sys.stderr)
         return 1
 
+    # 策略层：名单读不出来就**不发**。roster.json 是「谁不能收到消息」的最后一道闸，
+    # 它坏了还照发 = 把用户明确排除的人又发一遍；宁可今晚空跑（宁漏勿错）。
+    try:
+        roster = load_roster(PROJECT_ROOT, strict=True)
+    except RosterError as exc:
+        all_logs.append(f"[拒绝发送] 名单策略读不出来：{exc}")
+        _append_scan_log(all_logs)
+        print(f"名单策略读不出来：{exc}", file=sys.stderr)
+        return 1
+
+    # 生效名单 = (识别结果 ∪ 人工常驻) − 排除。说明行攒好一起落 scan log，别刷两遍。
+    effective_plan: list[tuple[object, ScanOutcome, list[str]]] = []
+    for account, outcome in planned:
+        names, notes = effective(outcome.identified, roster.get(account.id), outcome.legacy_excluded)
+        all_logs.extend(f"[{account.id}] {note}" for note in notes)
+        if not names:
+            all_logs.append(f"[{account.id}] 排除后没有可发送的人，保留旧名单并跳过本账号")
+            continue
+        effective_plan.append((account, outcome, names))
+
+    _append_scan_log(all_logs)
+
+    if not effective_plan:
+        print("没有任何账号产出可发送名单，本次不发送。", file=sys.stderr)
+        return 1
+
     # 只为识别成功的账号刷新名单（不重复抓取，用上一步的结果）。
-    for account, friends in planned:
+    for account, outcome, names in effective_plan:
         task_path = PROJECT_ROOT / "config" / "tasks" / f"{account.id}.json"
-        write_task_config(task_path, friends)
-        print(f"账号 {account.id}: {len(friends)} 个火花好友 -> {task_path.name}")
-        for name in friends:
+        write_task_config(task_path, names)
+        write_scan_snapshot(PROJECT_ROOT, account, outcome)
+        print(f"账号 {account.id}: {len(names)} 个火花好友 -> {task_path.name}")
+        for name in names:
             print(f"  - {name}")
 
     if dry_run:
         print("\n--dry-run：走完整发送链路，但不实际发消息。")
 
     # 逐账号发送：只跑识别成功的账号，沿用上游的串行 + 失败隔离语义。
-    return await _send_accounts([account for account, _ in planned], dry_run=dry_run)
+    return await _send_accounts([account for account, _, _ in effective_plan], dry_run=dry_run)
 
 
 async def _send_accounts(accounts, dry_run: bool = False) -> int:

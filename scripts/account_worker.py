@@ -12,7 +12,7 @@ await 会一起挂住 —— 09-29 22:00 那次 900s"超时"后，被取消的�
     python scripts/account_worker.py scan     --account account1
     python scripts/account_worker.py send     --account account1 [--dry-run]
 
-stdout 只输出约定 JSON（nickname/scan）；日志走 stderr 与 artifacts/。
+stdout 只输出约定 JSON（nickname / scan，scan 为 v2）；日志走 stderr 与 artifacts/。
 """
 
 import argparse
@@ -52,8 +52,17 @@ async def _nickname(account) -> dict:
 async def _scan(account) -> dict:
     import run_spark
 
-    friends, logs = await run_spark.scan_account(account)
-    return {"friends": friends, "logs": logs}
+    outcome = await run_spark.scan_account_detail(account)
+    # v2：除旧的 friends/logs 外多带 identified / roster / excluded，
+    # 让父进程能在**不重复开浏览器**的前提下做名单策略裁决（见 app/roster.py）。
+    return {
+        "v": 2,
+        "friends": outcome.friends,
+        "identified": outcome.identified,
+        "roster": outcome.detail,
+        "excluded": sorted(outcome.legacy_excluded),
+        "logs": outcome.logs,
+    }
 
 
 def _send(account, dry_run: bool) -> int:

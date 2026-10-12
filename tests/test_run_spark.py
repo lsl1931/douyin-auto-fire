@@ -138,10 +138,10 @@ async def test_scan_retries_once_after_timeout(monkeypatch) -> None:
     monkeypatch.setattr(run_spark, "_run_worker", fake_worker)
     account = Account(id="account1", enabled=True, env_file=Path(".env.account1"))
 
-    friends, logs = await run_spark._scan_account_bounded(account)
+    outcome = await run_spark._scan_account_bounded(account)
 
-    assert friends == ["A"]
-    assert logs == ["ok"]
+    assert outcome.friends == ["A"]
+    assert outcome.logs == ["ok"]
     assert calls == ["scan", "scan"]
 
 

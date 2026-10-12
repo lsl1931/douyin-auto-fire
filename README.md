@@ -32,6 +32,19 @@
 - 🔐 **登录凭证灵活**：支持 Cookie 或浏览器 Storage State
 - ⏱️ **模拟真人操作**：支持随机发送间隔和输入节奏
 
+## 🔥 名单管理（本机新增）
+
+识别结果不再是唯一名单：多了一层**人工可管理的策略层** `config/roster.json`，
+面板上可以直接点选「排除 / 常驻 / 恢复」，改动下次运行生效。
+
+生效名单 = （本次识别到的火花好友 ∪ 人工常驻）− 排除
+
+- 完整设计、迁移步骤与排障：见 [docs/roster.md](docs/roster.md)
+- 命令行入口（面板连不上时的兜底）：
+  `python scripts/roster.py list | effective | add | exclude | restore | import-env`
+- 历史上写在 `.env.accountN` 的 `EXCLUDED_FRIENDS` 仍然生效（取并集），
+  用 `python scripts/roster.py import-env --dry-run` 可以一次性搬进 roster.json。
+
 ## 🚀 快速使用教程
 
 根据自己的使用场景选择一种部署方式即可：

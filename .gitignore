@@ -19,3 +19,7 @@ config/tasks/
 config.json
 storage-state.json
 storage_state/
+
+# 名单策略层：里面是好友真实昵称，绝不进库（面板独占写权，见 docs/roster.md）
+config/roster.json
+config/roster.history.jsonl

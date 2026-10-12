@@ -4,7 +4,8 @@ from __future__ import annotations
 
 只读 + 受控写：
   - 读 artifacts/ config/ scripts/ 下的既有产物；
-  - **只**能写 config/accounts.json（账号增删），其余一律只读；
+  - **只**能写 config/accounts.json（账号增删）与 config/roster.json（名单策略），其余一律只读；
+    刻意不写 config/tasks/（那是 run_spark 每晚重算的产物）也不写 artifacts/（伪造发送台账 = 重复发送）；
   - 不发送任何消息、不碰登录态（storage_state/ 永不删改）。
 
 用法：
@@ -34,6 +35,24 @@ from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+for _extra in (str(PROJECT_ROOT), str(SCRIPTS_DIR)):
+    if _extra not in sys.path:
+        sys.path.insert(0, _extra)
+
+# app/roster.py 是**纯标准库**模块，import 它不会破坏「面板单文件、无第三方依赖」这个前提。
+# 面板和 run_spark 共用同一份 effective()，两边才不会各说一套话。
+from app.roster import (  # noqa: E402
+    RosterError,
+    effective,
+    load_roster,
+    read_audit,
+    remove_entry,
+    roster_digest,
+    roster_problem,
+    set_entry,
+)
+
 SPARK_TZ = "Asia/Shanghai"
 HEATMAP_DAYS = 14      # 热力格天数
 STATE_WARN_DAYS = 25   # 登录态超过这么多天没更新 -> 黄
@@ -303,6 +322,15 @@ def build_account(root: Path, account: dict, today: str, spark_days: dict) -> di
         "excluded": [],
         "missing": [],
         "error": None,
+        # 名单策略层（C4/C5）
+        "always": [],
+        "exclude": [],
+        "identified": [],
+        "effective": [],
+        "conflicts": [],
+        "scan_at": None,
+        "policy_error": None,
+        "policy_digest": "",
     }
     # 热力格只依赖"今天的日期"，不依赖任何文件 —— 先无条件铺满，
     # 这样即使下面读文件抛异常，卡片也能正常渲染（缺数据 = 全灰格）。
@@ -366,6 +394,39 @@ def build_account(root: Path, account: dict, today: str, spark_days: dict) -> di
     except OSError:
         pass
 
+    # ── 名单策略层（C4）：自动识别 / 人工常驻 / 已排除 / 生效 ──────────────
+    # 文件坏了也不抛：面板要把问题**显示出来**（横幅），而不是整页 500。
+    view["policy_error"] = roster_problem(root)
+    view["policy_digest"] = roster_digest(root)
+    policy = load_roster(root)          # strict=False：结构坏了返回空策略 + policy_error
+    account_policy = policy.get(account_id)
+    view["always"] = [
+        {"name": entry.name, "reason": entry.reason, "note": entry.note} for entry in account_policy.always
+    ]
+    view["exclude"] = [
+        {"name": entry.name, "reason": entry.reason, "note": entry.note} for entry in account_policy.exclude
+    ]
+
+    # 识别层快照由 run_spark 写（面板沙箱里 artifacts/ 只读）。缺它 = 本账号还没跑过。
+    snapshot_path = root / "artifacts" / account_id / "scan.json"
+    snapshot = None
+    if snapshot_path.is_file():
+        try:
+            snapshot = read_json(snapshot_path)
+        except Exception:
+            snapshot = None
+    if isinstance(snapshot, dict):
+        view["scan_at"] = snapshot.get("ts")
+        detail = [item for item in (snapshot.get("roster") or []) if isinstance(item, dict)]
+        identified = [str(item.get("name", "?")) for item in detail] or [
+            str(name) for name in (snapshot.get("identified") or [])
+        ]
+        view["identified"] = identified
+        view["conflicts"] = [str(item.get("name", "?")) for item in detail if item.get("duplicate")]
+        # 生效名单预览：和 run_spark 调同一个 effective()，面板不会跟实际发送说两套话。
+        names, _ = effective(identified, account_policy, snapshot.get("excluded_env") or [])
+        view["effective"] = names
+
     view["spark_days"] = {name: spark_days.get(name, "") for name in view["roster"]}
     return view
 
@@ -407,6 +468,7 @@ def build_status(root: Path) -> dict:
         "schedule": schedule,
         "ticks": build_ticks(root, schedule, now),
         "config_digest": _digest(_accounts_path(root)),
+        "roster_audit": read_audit(root, limit=8),
         "accounts": [
             build_account(root, account, today, spark_by_account.get(str(account.get("id", "")), {}))
             for account in accounts
@@ -521,6 +583,16 @@ footer { margin-top: 64px; padding-top: 26px; border-top: 1px solid var(--line-s
   color: var(--text3); font-size: 13px; line-height: 1.75; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
   background: var(--fill); padding: 2px 6px; border-radius: 5px; color: var(--text2); }
+.group { margin-top: 16px; }
+.group h4 { font-size: 13px; font-weight: 600; color: var(--text3); margin: 0 0 2px; }
+.chipbtn { font-size: 13px; font-weight: 400; padding: 5px 12px; border-radius: 999px;
+  background: var(--fill); color: var(--text2); }
+.chipbtn.x { color: var(--red); }
+.chipbtn.r { color: var(--green); }
+.chipbtn:hover { opacity: .8; }
+.roster-add { margin-top: 16px; }
+.policy-warn { margin-top: 12px; padding: 10px 14px; border-radius: var(--radius-sm);
+  background: rgba(255,149,0,.12); color: var(--orange); font-size: 13px; }
 """
 # 注：prefers-reduced-motion 的用户不想要动效，把过渡关掉。
 CSS += """
@@ -615,6 +687,27 @@ def _overall_lead(status: dict) -> str:
     return f"今天还有 {len(pending)} 个账号没跑完。"
 
 
+def _roster_chip(account_id: str, name: str, action: str, mark: str, css: str, nonce: str, digest: str) -> str:
+    """一颗可点的名单 chip：按钮本身就是那个人的名字 + 一个动作符号。
+
+    digest 必须是 **roster.json** 的摘要（不是 accounts.json 的），否则 CAS 永远失败。
+    """
+    return (
+        f'<form method="post" action="{action}" style="margin:0">'
+        f'<input type="hidden" name="nonce" value="{_esc(nonce)}">'
+        f'<input type="hidden" name="digest" value="{_esc(digest)}">'
+        f'<input type="hidden" name="id" value="{_esc(account_id)}">'
+        f'<input type="hidden" name="name" value="{_esc(name)}">'
+        f'<button class="{css}" type="submit" title="{_esc(name)}">{_esc(name)} {mark}</button>'
+        f"</form>"
+    )
+
+
+def _roster_group(title: str, chips: list[str], empty: str = "空") -> str:
+    body = "".join(chips) or f'<span class="muted">{_esc(empty)}</span>'
+    return f'<div class="group"><h4>{_esc(title)}</h4><div class="chips">{body}</div></div>'
+
+
 def _account_card(view: dict, nonce: str, digest: str) -> str:
     last_run = view.get("last_run") or {}
     dry_note = ' <span class="muted">(dry-run)</span>' if last_run.get("dry_run") else ""
@@ -631,6 +724,17 @@ def _account_card(view: dict, nonce: str, digest: str) -> str:
     )
     toggle_label = "停用" if view["enabled"] else "启用"
     account_id = view["id"]
+    policy_warn = ""
+    if view.get("policy_error"):
+        policy_warn = (
+            f'<div class="policy-warn">名单文件读不出来：{_esc(view["policy_error"])}'
+            "（再保存一次会把内容覆盖掉，建议先自行修好文件）</div>"
+        )
+    elif view.get("conflicts"):
+        policy_warn = (
+            f'<div class="policy-warn">同名冲突：{_esc("、".join(view["conflicts"]))}'
+            "（发送阶段按昵称定位，只会发给第一个；要跳过请点 ✕ 排除）</div>"
+        )
     return (
         f'<div class="card{" off" if not view["enabled"] else ""}">'
         f'<h3>{_esc(account_id)}'
@@ -649,11 +753,47 @@ def _account_card(view: dict, nonce: str, digest: str) -> str:
         + '<div class="heat">' + "".join(_heat_cell(day) for day in view["days"]) + "</div>"
         + (f'<div class="heat-k"><span>{_esc(view["days"][0]["date"])}</span>'
            f'<span>{_esc(view["days"][-1]["date"])}</span></div>' if view["days"] else "")
-        + "<details><summary>名单明细（括号内为识别到的火花状态）</summary>"
-        + f'<div class="chips">'
-        + ("".join(f'<span class="chip">{_esc(n)}</span>' for n in view["spark_days"])
-           or '<span class="muted">空</span>')
-        + "</div></details>"
+        + "<details open><summary>名单明细（括号内为识别到的火花状态）</summary>"
+        + policy_warn
+        + _roster_group(
+            f"自动识别 ({len(view['identified'])})",
+            [
+                _roster_chip(
+                    account_id, name, "/roster/exclude", "✕", "chipbtn x", nonce, view["policy_digest"]
+                )
+                for name in view["identified"]
+            ],
+            empty="还没跑过识别（下次运行后出现）",
+        )
+        + _roster_group(
+            f"人工常驻 ({len(view['always'])})",
+            [
+                _roster_chip(
+                    account_id, item["name"], "/roster/restore", "✕", "chipbtn x", nonce, view["policy_digest"]
+                )
+                for item in view["always"]
+            ],
+            empty="无（识别不到也强制续火的人放这里）",
+        )
+        + _roster_group(
+            f"已排除 ({len(view['exclude'])})",
+            [
+                _roster_chip(
+                    account_id, item["name"], "/roster/restore", "↺", "chipbtn r", nonce, view["policy_digest"]
+                )
+                for item in view["exclude"]
+            ],
+            empty="无",
+        )
+        + '<form class="row roster-add" method="post" action="/roster/always">'
+          f'<input type="hidden" name="nonce" value="{_esc(nonce)}">'
+          f'<input type="hidden" name="digest" value="{_esc(view["policy_digest"])}">'
+          f'<input type="hidden" name="id" value="{_esc(account_id)}">'
+          '<input type="text" name="name" placeholder="昵称（精确匹配）" maxlength="64" required>'
+          '<button class="ghost" type="submit">添加为常驻</button></form>'
+        + f'<div class="note">上次扫描：{_esc(_friendly_time(view["scan_at"]) if view["scan_at"] else "无记录")}'
+          f' · 本次生效 <b>{len(view["effective"])}</b> 人 · 名单改动下次运行生效</div>'
+        + "</details>"
         + '<div class="actions">'
         + '<form class="row" method="post" action="/accounts/toggle">'
           f'<input type="hidden" name="nonce" value="{_esc(nonce)}">'
@@ -666,6 +806,16 @@ def _account_card(view: dict, nonce: str, digest: str) -> str:
           f'<input type="hidden" name="id" value="{_esc(account_id)}">'
           f'<button class="danger" type="submit">删除</button></form>'
         + "</div></div>"
+    )
+
+
+def _audit_line(row: dict) -> str:
+    """一行名单变更记录：时间 · 账号 [动作] 名字 · 谁做的。"""
+    kind = f'[{row.get("kind", "")}] ' if row.get("kind") else ""
+    return (
+        f'<div class="note">{_esc(_friendly_time(row.get("ts")))} · '
+        f'{_esc(row.get("account", ""))} {_esc(kind)}{_esc(row.get("name", ""))} '
+        f'<span class="muted">{_esc(row.get("action", ""))} by {_esc(row.get("actor", ""))}</span></div>'
     )
 
 
@@ -694,6 +844,8 @@ def render_html(status: dict, nonce: str = "", flash: tuple[str, str] | None = N
         flash_html = f'<div class="flash {"ok" if kind == "ok" else "err"}">{_esc(message)}</div>'
 
     tail = "\n".join(status.get("scan_log_tail", []))
+    audit_rows = status.get("roster_audit") or []
+    audit_html = "".join(_audit_line(row) for row in audit_rows) or '<p class="muted">暂无记录</p>'
     last_trigger = _esc(_friendly_time(schedule.get("last_trigger")))
     next_elapse = _esc(_friendly_time(schedule.get("next_elapse")))
 
@@ -732,10 +884,13 @@ def render_html(status: dict, nonce: str = "", flash: tuple[str, str] | None = N
         + "删除账号不会删除它的登录态与发送历史（避免同一天重复发送）。</p></section>"
         + "<section><details><summary>识别日志（最近 "
         + str(SCAN_LOG_TAIL) + " 行）</summary><pre>" + _esc(tail) + "</pre></details></section>"
-        + "<footer>面板可写范围仅限 <code>config/accounts.json</code>（可选新建 <code>.env.&lt;id&gt;</code>）；"
+        + "<section><details><summary>名单变更记录（最近 8 条）</summary>" + audit_html
+        + "</details></section>"
+        + "<footer>面板可写范围仅限 <code>config/accounts.json</code>（账号增删）与 "
+        + "<code>config/roster.json</code>（名单策略，可选新建 <code>.env.&lt;id&gt;</code>）；"
         + "<code>storage_state/</code> 与 <code>artifacts/</code> 全程只读。<br>"
         f'生成于 {_esc(_friendly_time(status.get("generated_at")))} · '
-        + "数据源：history.json · result.json · spark_scan.log · systemd timer</footer>"
+        + "数据源：history.json · result.json · spark_scan.log · scan.json · roster.json · systemd timer</footer>"
         + "</div></body></html>"
     )
 
@@ -916,6 +1071,50 @@ def delete_account(root: Path, account_id: str, expect_digest: str | None) -> st
     return f"已删除 {account_id}（登录态与发送历史保留，以防重复发送）"
 
 
+# ── 名单写操作（C5） ─────────────────────────────────────────────────────────
+#
+# 与账号增删共用同一套安全积木：一次性 nonce + roster.json 的 digest 乐观锁 + 原子写。
+# 刻意只碰 config/roster.json：
+#   · 不写 config/tasks/ —— 那是 run_spark 每晚重算的产物，面板写它会和 21:00 的运行抢文件；
+#   · 不碰 artifacts/    —— 面板沙箱里本就只读，防的就是伪造发送台账造成重复发送。
+
+# 名单写的进程内串行锁：ThreadingHTTPServer 是多线程的，而 roster.json 还不存在时
+# digest 为空 —— 那一刻乐观锁没有可比版本，靠这把锁保证「读 → 改 → 写」不交错。
+_ROSTER_LOCK = threading.Lock()
+
+
+def _roster_mutation(root: Path, form: dict, digest: str | None, action: str, actor: str = "panel") -> str:
+    account_id = form.get("id", [""])[0]
+    name = form.get("name", [""])[0]
+    # RosterError 是 ValueError，不转成 PanelError 的话会被兜底成「操作失败：RosterError: …」，
+    # 而它的 message 本来就是写给人看的（「已经在排除名单里了」这类）。
+    try:
+        with _ROSTER_LOCK:
+            if action == "always":
+                return set_entry(
+                    root,
+                    account_id,
+                    "always",
+                    name,
+                    note=form.get("note", [""])[0],
+                    expect_digest=digest,
+                    actor=actor,
+                )
+            if action == "exclude":
+                return set_entry(
+                    root,
+                    account_id,
+                    "exclude",
+                    name,
+                    reason=form.get("reason", [""])[0] or "面板排除",
+                    expect_digest=digest,
+                    actor=actor,
+                )
+            return remove_entry(root, account_id, name, expect_digest=digest, actor=actor)
+    except RosterError as exc:
+        raise PanelError(str(exc)) from exc
+
+
 # ── HTTP ────────────────────────────────────────────────────────────────────
 
 # 一次性 nonce：GET 时发放，POST 时消费。防 CSRF —— 浏览器会自动带上 Basic 凭据，
@@ -1017,8 +1216,14 @@ class Handler(BaseHTTPRequestHandler):
             "/accounts/toggle": toggle_account,
             "/accounts/delete": delete_account,
         }
+        # 名单路由单独一张表：它们的表单多一个 name 字段，且 digest 校验的是 roster.json。
+        roster_routes = {
+            "/roster/always": "always",
+            "/roster/exclude": "exclude",
+            "/roster/restore": "restore",
+        }
         handler = routes.get(path)
-        if handler is None:
+        if handler is None and path not in roster_routes:
             self._send(404, "text/plain", "not found")
             return
         try:
@@ -1034,6 +1239,10 @@ class Handler(BaseHTTPRequestHandler):
             digest = form.get("digest", [""])[0] or None
             if path == "/accounts/add":
                 message = handler(self.root, account_id, bool(form.get("make_env")), digest)
+            elif path in roster_routes:
+                message = _roster_mutation(
+                    self.root, form, digest, roster_routes[path], actor=f"panel:{self.client_address[0]}"
+                )
             else:
                 message = handler(self.root, account_id, digest)
         except PanelError as exc:
