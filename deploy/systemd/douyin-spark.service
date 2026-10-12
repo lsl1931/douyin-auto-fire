@@ -21,6 +21,9 @@ Environment=XDG_DATA_HOME=/tools/douyin-spark/.runtime/data
 Environment=TMPDIR=/tools/douyin-spark/.runtime/tmp
 ExecStartPre=/bin/mkdir -p /tools/douyin-spark/.runtime/cache /tools/douyin-spark/.runtime/config /tools/douyin-spark/.runtime/data /tools/douyin-spark/.runtime/tmp
 ExecStart=/tools/douyin-spark/.venv/bin/python scripts/run_spark.py
+# 兜底清理：service 因任何原因结束时，杀掉仍挂在项目浏览器目录上的 chromium。
+# 精确匹配项目内路径，避免误杀同机 weibo / wb2api 的进程。
+ExecStopPost=/bin/sh -c 'pkill -f "/tools/douyin-spark/.browsers" || true'
 # 20min 上界（原 45min）：健康的一次实测只要 1~2 分钟，20min 足够；
 # 缩短是为了让 21:00 那次最晚 21:20 死掉，22:00 的补跑才有机会接上。
 # 注意必须 > app/history.py 的 STALE_LOCK_SECONDS 才能避免锁被误抢。

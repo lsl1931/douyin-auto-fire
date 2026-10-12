@@ -45,6 +45,17 @@ class History:
         self.entries[key] = {"status": "success", "finished_at": datetime.now().astimezone().isoformat()}
         self._save()
 
+    def release(self, key: str) -> None:
+        """撤销占位（仅用于「确定没发出」）。
+
+        发送动作尚未触发就失败时，reserve() 写下的 unknown 会让当晚后续 tick
+        把该好友当成"已处理"跳过 —— 补跑网对失败者失效（2026-09-30 实测）。
+        确定没发出的失败必须释放，交给下一个 tick 重试；结果不确定的保持占位。
+        """
+        if key in self.entries:
+            del self.entries[key]
+            self._save()
+
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")

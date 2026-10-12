@@ -59,7 +59,7 @@ async def test_authentication_failure_stops_remaining_targets_and_notifies(monke
     monkeypatch.setattr(main_module, "open_douyin", fake_open_douyin)
     monkeypatch.setattr(main_module, "open_private_messages", AsyncMock())
     monkeypatch.setattr(main_module, "DouyinChat", MagicMock(return_value=chat))
-    monkeypatch.setattr(main_module, "verify_login", AsyncMock(side_effect=AuthenticationError("登录失效")))
+    monkeypatch.setattr(main_module, "probe_login", AsyncMock(side_effect=AuthenticationError("登录失效")))
     monkeypatch.setattr(main_module, "_screenshot", AsyncMock(return_value=None))
     monkeypatch.setattr(main_module, "_write_results", MagicMock())
     monkeypatch.setattr(main_module, "_notify_dingtalk", notify)
@@ -138,7 +138,7 @@ async def test_waits_between_consecutive_messages_for_same_friend(monkeypatch, t
     monkeypatch.setattr(main_module, "open_douyin", fake_open_douyin)
     monkeypatch.setattr(main_module, "open_private_messages", AsyncMock())
     monkeypatch.setattr(main_module, "DouyinChat", MagicMock(return_value=chat))
-    monkeypatch.setattr(main_module, "verify_login", AsyncMock())
+    monkeypatch.setattr(main_module, "probe_login", AsyncMock(return_value="ok"))
     monkeypatch.setattr(main_module, "send_message", send_message)
     monkeypatch.setattr("asyncio.sleep", fake_sleep)
     monkeypatch.setattr(main_module, "_screenshot", AsyncMock(return_value=None))
@@ -149,3 +149,99 @@ async def test_waits_between_consecutive_messages_for_same_friend(monkeypatch, t
     assert await main_module.run() == 0
     assert send_message.await_count == 2
     assert sleeps == [0.5]
+
+def _retry_settings(tmp_path):
+    settings = _settings(tmp_path)
+    settings = Settings(
+        task_config_path=settings.task_config_path,
+        storage_state=settings.storage_state,
+        cookie=settings.cookie,
+        headless=True,
+        browser_path=None,
+        artifacts_dir=tmp_path / "artifacts",
+        trace=False,
+    )
+    return settings
+
+
+def _retry_task():
+    message = Message(type="text", content="测试")
+    return TaskConfig(
+        task_id="daily-streak",
+        timezone="Asia/Shanghai",
+        targets=(Target(name="好友A", messages=(message,)),),
+        stickers={},
+        interval_min=0,
+        interval_max=0,
+        continue_on_error=True,
+        prevent_duplicates=True,
+    )
+
+
+async def _run_with_send_error(monkeypatch, tmp_path, send_error):
+    """跑一次 run()：发送阶段抛 send_error，返回 (退出码, settings, task)。"""
+    from contextlib import asynccontextmanager as _acm
+
+    settings = _retry_settings(tmp_path)
+    task = _retry_task()
+    page = MagicMock()
+    session = SimpleNamespace(page=page, context=MagicMock())
+
+    @_acm
+    async def fake_open_douyin(_settings):
+        yield session
+
+    chat = MagicMock()
+    chat.open_target = AsyncMock()
+    monkeypatch.setattr(main_module, "load_settings", lambda _env=None: settings)
+    monkeypatch.setattr(main_module, "load_task", lambda _settings: task)
+    monkeypatch.setattr(main_module, "open_douyin", fake_open_douyin)
+    monkeypatch.setattr(main_module, "open_private_messages", AsyncMock())
+    monkeypatch.setattr(main_module, "DouyinChat", MagicMock(return_value=chat))
+    monkeypatch.setattr(main_module, "probe_login", AsyncMock(return_value="ok"))
+    error = send_error
+    monkeypatch.setattr(main_module, "send_message", AsyncMock(side_effect=error))
+    monkeypatch.setattr(main_module, "_screenshot", AsyncMock(return_value=None))
+    monkeypatch.setattr(main_module, "_write_results", MagicMock())
+    monkeypatch.setattr(main_module, "_notify_dingtalk", AsyncMock())
+    monkeypatch.setattr(main_module, "_notify_webhook", AsyncMock())
+    monkeypatch.setattr(main_module, "_configure_logging", lambda *a, **k: None)
+    code = await main_module.run()
+    return code, settings, task
+
+
+@pytest.mark.asyncio
+async def test_message_not_sent_releases_placeholder(monkeypatch, tmp_path) -> None:
+    """D1 回归：确定没发出的失败必须释放占位，当晚后续 tick 才能补发。"""
+    from app.history import History
+    from app.sender import MessageNotSentError
+
+    code, settings, task = await _run_with_send_error(
+        monkeypatch, tmp_path, MessageNotSentError("在抖音表情面板中找不到原生表情: 续火花")
+    )
+
+    assert code == 1  # 该好友记失败，但占位已释放
+    history = History(settings.artifacts_dir / "history.json")
+    key = history.key(
+        task.task_id, history.run_date(task.timezone), "好友A", main_module._message_id(0, task.targets[0].messages[0])
+    )
+    assert not history.contains(key)
+
+
+@pytest.mark.asyncio
+async def test_uncertain_failure_keeps_placeholder(monkeypatch, tmp_path) -> None:
+    """不确定（可能已发出）的失败必须保留 unknown，当天不重发（K1/A）。"""
+    from app.history import History
+    from app.douyin import PageOperationError
+
+    code, settings, task = await _run_with_send_error(
+        monkeypatch, tmp_path, PageOperationError("文字发送状态未能确认（发送超时或状态不确定）")
+    )
+
+    assert code == 1
+    history = History(settings.artifacts_dir / "history.json")
+    key = history.key(
+        task.task_id, history.run_date(task.timezone), "好友A", main_module._message_id(0, task.targets[0].messages[0])
+    )
+    assert history.contains(key)
+    assert history.entries[key]["status"] == "unknown"

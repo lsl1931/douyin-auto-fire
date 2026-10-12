@@ -12,6 +12,16 @@ from app.models import Message, Sticker
 from app.selectors import IMAGE_INPUTS, MESSAGE_INPUTS, STICKER_BUTTONS, STICKER_PANELS
 
 
+class MessageNotSentError(PageOperationError):
+    """确定没有触发平台发送动作。
+
+    用于区分两类失败：
+    - MessageNotSentError：页面动作/参数层面的失败，平台侧没有产生任何消息 →
+      历史占位可以安全释放，当晚后续 tick 允许重试（2026-09-30 K1 决策）；
+    - 普通 PageOperationError：动作已触发但结果无法确认（可能已发出）→ 保守处理，
+      当天不重试，避免给同一个人发两条。
+    """
+
 def _monotonic() -> float:
     """Monotonic clock for the send-state deadline.
 
@@ -124,16 +134,16 @@ async def send_message(page: Page, chat: DouyinChat, message: Message, stickers:
         return
     if message.type == "image":
         if message.path is None:
-            raise PageOperationError("图片消息缺少文件路径")
+            raise MessageNotSentError("图片消息缺少文件路径")
         await send_image(page, message.path.as_posix())
         return
     if message.type == "douyin_sticker":
         sticker = stickers.get(message.sticker or "")
         if sticker is None:
-            raise PageOperationError(f"没有原生表情映射: {message.sticker}")
+            raise MessageNotSentError(f"没有原生表情映射: {message.sticker}")
         await send_douyin_sticker(page, sticker)
         return
-    raise PageOperationError(f"不支持的消息类型: {message.type}")
+    raise MessageNotSentError(f"不支持的消息类型: {message.type}")
 
 
 async def send_text(chat: DouyinChat, content: str) -> None:
@@ -151,7 +161,7 @@ async def send_text(chat: DouyinChat, content: str) -> None:
             timeout=5_000,
         )
     except Exception as exc:
-        raise PageOperationError("文字未能写入聊天输入框") from exc
+        raise MessageNotSentError("文字未能写入聊天输入框") from exc
 
     before = await _mark_latest_outgoing_message(page)
     await page.wait_for_timeout(300)
@@ -168,7 +178,7 @@ async def send_image(page: Page, image_path: str) -> None:
             file_input = candidate
             break
     if file_input is None:
-        raise PageOperationError("找不到图片上传控件")
+        raise MessageNotSentError("找不到图片上传控件")
     await file_input.set_input_files(image_path)
     await page.wait_for_timeout(1_500)
 
@@ -249,7 +259,7 @@ async def send_douyin_sticker(page: Page, sticker: Sticker) -> None:
             if await items.count() > sticker.fallback_index:
                 await _click_and_confirm_sticker(page, items.nth(sticker.fallback_index), before, name)
                 return
-        raise PageOperationError(f"在抖音表情面板中找不到原生表情: {sticker.name}")
+        raise MessageNotSentError(f"在抖音表情面板中找不到原生表情: {sticker.name}")
     finally:
         await _restore_composer(page)
 
@@ -387,7 +397,7 @@ async def _await_send_terminal_state(
                 f"{label}发送状态未能确认（发送超时或状态不确定），为避免重复不会自动重试"
             )
         if await _marker_visible(scope, SEND_FAILURE_MARKERS):
-            raise PageOperationError(f"{label}发送失败，页面提示可以重试")
+            raise MessageNotSentError(f"{label}发送失败，页面提示可以重试")
         if await _marker_visible(scope, SEND_PENDING_MARKERS):
             break  # -> resolve pending in Phase 2
         await page.wait_for_timeout(SEND_POLL_INTERVAL_MS)
@@ -403,13 +413,13 @@ async def _await_send_terminal_state(
                 f"{label}发送状态未能确认（发送超时或状态不确定），为避免重复不会自动重试"
             )
         if await _marker_visible(scope, SEND_FAILURE_MARKERS):
-            raise PageOperationError(f"{label}发送失败，页面提示可以重试")
+            raise MessageNotSentError(f"{label}发送失败，页面提示可以重试")
         if not await _marker_visible(scope, SEND_PENDING_MARKERS):
             # Spinner gone. Require it to STAY clear across the stable window --
             # the retry marker can mount a tick after the spinner disappears.
             await page.wait_for_timeout(SEND_STABLE_INTERVAL_MS)
             if await _marker_visible(scope, SEND_FAILURE_MARKERS):
-                raise PageOperationError(f"{label}发送失败，页面提示可以重试")
+                raise MessageNotSentError(f"{label}发送失败，页面提示可以重试")
             if not await _marker_visible(scope, SEND_PENDING_MARKERS):
                 return  # terminal: success
             # spinner reappeared -> keep waiting

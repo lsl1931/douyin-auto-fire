@@ -103,13 +103,20 @@ async def fetch_chats(page) -> list[dict]:
     if rows is None:
         return []
 
-    chats: dict[str, dict] = {}
+    # 去重键 =（昵称, 第二行）。第二行是火花数/日期这类稳定字段：
+    #   - 同一会话被虚拟滚动重复渲染时，抖动的是第 3/4 行（在线状态 ↔ 消息预览/头像挂件），
+    #     第二行不变 —— 按整行文本去重会把这些当成两个会话（2026-09-30 线上实测 6 例假重复）；
+    #   - 真重名（两个不同好友用同一个昵称）的第二行通常不同，例如 '09/14' vs '09/10'，
+    #     仍会被识别出来并告警，避免其中一个永远收不到续火花。
+    chats: dict[tuple[str, str], dict] = {}
     stagnant = 0
     at_bottom = 0
     for _ in range(MAX_SCROLL_STEPS):
         before = len(chats)
         for chat in await _read_rows(page, selector):
-            chats.setdefault(chat["name"], chat)
+            lines = chat["lines"]
+            second = lines[1] if len(lines) > 1 else ""
+            chats.setdefault((chat["name"], second), chat)
         stagnant = 0 if len(chats) > before else stagnant + 1
 
         state = await page.evaluate(_SCROLL_JS, SCROLL_STEP_PX)
@@ -125,7 +132,13 @@ async def fetch_chats(page) -> list[dict]:
         if stagnant >= 4:
             break  # 连续多轮没有新行，判定收敛
         await page.wait_for_timeout(500)
-    return list(chats.values())
+    rows = list(chats.values())
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["name"]] = counts.get(row["name"], 0) + 1
+    for row in rows:
+        row["duplicate_name"] = counts[row["name"]] > 1
+    return rows
 
 
 async def _main(env_file: str | None) -> int:

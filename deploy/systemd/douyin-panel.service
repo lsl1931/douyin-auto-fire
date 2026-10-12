@@ -1,27 +1,21 @@
 [Unit]
-Description=Douyin Spark panel (状态查看 + 账号增删)
+Description=Douyin Spark read-only dashboard
 After=network.target
 
 [Service]
-Type=simple
 User=douyin-spark
 Group=douyin-spark
 WorkingDirectory=/tools/douyin-spark
-# 公网直连：绑 0.0.0.0。安全依赖两道 —— PANEL_TOKEN（强制，本文件下方加载）+ 腾讯云安全组
-# 收窄到「面板端口 + 用户 IP」。不要在这台机上裸奔：同机还有 wb2api / 微博 / 宝塔。
-Environment=PANEL_BIND=0.0.0.0
+Environment=PANEL_BIND=127.0.0.1
 Environment=PANEL_PORT=8799
-# token 单独放 .env.panel（600），不进 git、不进 journal。
-EnvironmentFile=-/tools/douyin-spark/.env.panel
 ExecStart=/tools/douyin-spark/.venv/bin/python scripts/dashboard.py
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
+PrivateTmp=true
+# 面板只读产物：一个可写路径都不给，真去写就会失败。
 ProtectSystem=strict
 ProtectHome=read-only
-# 面板只读 artifacts/ 与 storage_state/，唯一可写路径是 config/（账号增删）。
-# 刻意不给 artifacts：history.json 被改会导致重复发送。
-ReadWritePaths=/tools/douyin-spark/config
 
 [Install]
 WantedBy=multi-user.target

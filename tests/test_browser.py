@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import app.browser as browser_module
 from app.browser import (
     AuthenticationError,
     RiskControlError,
@@ -234,3 +235,64 @@ def test_ignores_cookie_editor_empty_name_artifact() -> None:
 def test_rejects_cookie_without_domain() -> None:
     with pytest.raises(ConfigError, match="缺少有效的 domain"):
         _normalize_cookies([{"name": "UIFID", "value": "token"}])
+
+# ---------------------------------------------------------------------------
+# probe_login：单好友级自检（D2）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_probe_login_transient_risk_marker_is_not_fatal(monkeypatch) -> None:
+    """风控 marker 一闪而过（二次确认时已消失）+ 正向证据在 → ok，不再误杀整账号。"""
+    page = MagicMock()
+    page.wait_for_timeout = AsyncMock()
+    risk_calls: list[int] = []
+
+    async def fake_first_visible(page_arg, selectors, timeout_ms):
+        return 'input[placeholder*="搜索"]'
+
+    async def fake_any_visible(page_arg, selectors, timeout_ms):
+        if selectors is RISK_MARKERS:
+            risk_calls.append(1)
+            return len(risk_calls) == 1  # 第一次可见，二次确认时消失
+        return False
+
+    monkeypatch.setattr(browser_module, "_first_visible_selector", fake_first_visible)
+    monkeypatch.setattr(browser_module, "_any_visible", fake_any_visible)
+
+    assert await browser_module.probe_login(page) == "ok"
+
+
+@pytest.mark.asyncio
+async def test_probe_login_persistent_risk_marker_returns_risk(monkeypatch) -> None:
+    page = MagicMock()
+    page.wait_for_timeout = AsyncMock()
+
+    async def fake_first_visible(page_arg, selectors, timeout_ms):
+        return None
+
+    async def fake_any_visible(page_arg, selectors, timeout_ms):
+        return selectors is RISK_MARKERS
+
+    monkeypatch.setattr(browser_module, "_first_visible_selector", fake_first_visible)
+    monkeypatch.setattr(browser_module, "_any_visible", fake_any_visible)
+
+    assert await browser_module.probe_login(page) == "risk"
+
+
+@pytest.mark.asyncio
+async def test_probe_login_without_evidence_returns_unknown(monkeypatch) -> None:
+    """没有任何证据时返回 unknown（调用方只告警），不再默认判失效。"""
+    page = MagicMock()
+    page.wait_for_timeout = AsyncMock()
+
+    async def fake_first_visible(page_arg, selectors, timeout_ms):
+        return None
+
+    async def fake_any_visible(page_arg, selectors, timeout_ms):
+        return False
+
+    monkeypatch.setattr(browser_module, "_first_visible_selector", fake_first_visible)
+    monkeypatch.setattr(browser_module, "_any_visible", fake_any_visible)
+
+    assert await browser_module.probe_login(page) == "unknown"

@@ -58,3 +58,52 @@ def test_status_and_render_survive_missing_artifacts(tmp_path):
     assert account["error"].startswith("FileNotFoundError")
     assert "account1" in dashboard.render_text(status)
     assert "account1" in dashboard.render_html(status)
+
+def test_classify_tick_requires_real_send_evidence():
+    """D4：只有 scan 识别行、没有 history 证据时，不许显示「已发送」。"""
+    events = {"run": 1, "skip": 0, "recognized": 1}
+    assert dashboard.classify_tick(events, 21, 23, None)[0] == "unsent"
+    assert dashboard.classify_tick(events, 21, 23, {"success": 18})[0] == "sent"
+    assert dashboard.classify_tick(events, 21, 23, {"success": 17, "unknown": 1})[0] == "partial"
+    assert dashboard.classify_tick(events, 21, 23, {"failed": 2})[0] == "failed"
+    assert dashboard.classify_tick({"run": 1, "skip": 1, "recognized": 0}, 21, 23, None)[0] == "skipped"
+    assert dashboard.classify_tick(None, 22, 21, None)[0] == "pending"
+    assert dashboard.classify_tick(None, 21, 22, None)[0] == "not_fired"
+
+
+def test_hour_evidence_filters_day_and_ignores_missing_timestamps():
+    history = {
+        "t:2026-09-29:甲:0-1": {"status": "success", "finished_at": "2026-09-29T21:07:53+08:00"},
+        "t:2026-09-29:乙:0-1": {"status": "unknown", "started_at": "2026-09-29T22:00:10+08:00"},
+        "t:2026-09-28:甲:0-1": {"status": "success", "finished_at": "2026-09-28T23:08:00+08:00"},
+        "t:2026-09-29:丙:0-1": {"status": "success"},  # 无时间戳：不计入证据
+        "garbage": {"status": "success"},
+    }
+    evidence = dashboard.hour_evidence(history, "2026-09-29")
+    assert evidence[21] == {"success": 1, "failed": 0, "unknown": 0}
+    assert evidence[22] == {"success": 0, "failed": 0, "unknown": 1}
+    assert 23 not in evidence
+
+
+def test_build_status_tick_not_green_without_history(tmp_path):
+    """回归 D4：scan log 有识别行、history 当天为空 → tick 显示 unsent 而不是 sent。"""
+    import json as _json
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    today = datetime.now(ZoneInfo(dashboard.SPARK_TZ)).date().isoformat()
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config" / "accounts.json").write_text(
+        _json.dumps({"accounts": [{"id": "account1", "enabled": True}]}), encoding="utf-8"
+    )
+    (tmp_path / "artifacts").mkdir(parents=True)
+    (tmp_path / "artifacts" / "spark_scan.log").write_text(
+        f"{today}T21:00:05+08:00 [run] 开始（pid=1，dry_run=False）\n"
+        f"{today}T21:01:20+08:00 [account1] 识别到 2 个火花好友: A, B\n",
+        encoding="utf-8",
+    )
+
+    status = dashboard.build_status(tmp_path)
+    tick21 = next(tick for tick in status["ticks"] if tick["hour"] == 21)
+    assert tick21["state"] == "unsent"
+    assert status["accounts"][0]["today"]["has_data"] is False

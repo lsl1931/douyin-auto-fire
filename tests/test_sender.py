@@ -7,6 +7,7 @@ from app.douyin import PageOperationError
 from app.selectors import IMAGE_INPUTS
 from app.sender import (
     LATEST_OUTGOING_MESSAGE,
+    MessageNotSentError,
     MESSAGE_CONFIRM_ANCHOR,
     SEND_BUTTONS,
     SEND_FAILURE_MARKERS,
@@ -1049,3 +1050,29 @@ async def test_real_image_pending_then_success(monkeypatch, tmp_path) -> None:
         await sender_module.send_image(page, img.as_posix())
     finally:
         await _teardown_real_page(page)
+
+# ---------------------------------------------------------------------------
+# 失败分级：确定没发出 vs 结果不确定（D1）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_missing_sticker_mapping_is_message_not_sent() -> None:
+    with pytest.raises(MessageNotSentError, match="没有原生表情映射"):
+        await send_message(MagicMock(), MagicMock(), Message(type="douyin_sticker", sticker="续火花"), {})
+
+
+@pytest.mark.asyncio
+async def test_image_without_path_is_message_not_sent() -> None:
+    with pytest.raises(MessageNotSentError, match="缺少文件路径"):
+        await send_message(MagicMock(), MagicMock(), Message(type="image"), {})
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_is_message_not_sent() -> None:
+    """页面明确报失败（重试标记）→ 确定没发出，可安全补发。"""
+    timeline = _Timeline([(True, False)])
+    page = _FakePage(timeline)
+
+    with pytest.raises(MessageNotSentError, match="发送失败"):
+        await _confirm_outgoing_message(page, ("anchor", "old"), "文字", expected_text="测试文字")

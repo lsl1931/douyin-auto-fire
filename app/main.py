@@ -12,7 +12,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from app.browser import AuthenticationError, RiskControlError, SearchBoxNotReadyError, open_douyin, open_private_messages, save_trace, verify_login
+from app.browser import AuthenticationError, RiskControlError, SearchBoxNotReadyError, open_douyin, open_private_messages, probe_login, save_trace
 from app.config import ConfigError, load_settings, load_task
 from app.douyin import DouyinChat, PageOperationError
 from app.errors import classify_error, get_retry_strategy, should_stop_all_tasks
@@ -22,7 +22,7 @@ from app.models import Settings, TargetResult
 from app.notifier import send_dingtalk_notification, send_webhook_notification
 from app.privacy import RedactingFormatter, build_target_aliases, redact_text, target_alias
 from app.progress import create_single_run_progress
-from app.sender import send_message
+from app.sender import MessageNotSentError, send_message
 
 
 LOGGER = logging.getLogger("douyin_sender")
@@ -118,8 +118,28 @@ async def run(dry_run: bool = False, env_file: str | None = None) -> int:
 
                                 # 发送单条消息并计时
                                 msg_start = time.time()
-                                await verify_login(page, timeout_ms=3_000)
-                                await send_message(page, chat, message, task.stickers)
+                                try:
+                                    state = await probe_login(page)
+                                    if state == "risk":
+                                        raise RiskControlError("发送过程中检测到安全验证")
+                                    if state == "expired":
+                                        raise AuthenticationError("发送过程中登录状态失效")
+                                    if state == "unknown":
+                                        LOGGER.warning(
+                                            "登录自检未拿到正向证据（页面可能仍在渲染），继续发送当前好友"
+                                        )
+                                    await send_message(page, chat, message, task.stickers)
+                                except MessageNotSentError:
+                                    # 确定没发出（表情找不到/输入没写进去/平台明确报失败）：
+                                    # 释放占位，允许当晚后续 tick 补发（2026-09-30 K1 决策）。
+                                    if task.prevent_duplicates:
+                                        history.release(key)
+                                    raise
+                                except (AuthenticationError, RiskControlError):
+                                    # 发送动作尚未触发就判定登录/风控异常：同样确定没发出。
+                                    if task.prevent_duplicates:
+                                        history.release(key)
+                                    raise
                                 msg_duration = time.time() - msg_start
                                 metrics.record_message_time(msg_duration)
 

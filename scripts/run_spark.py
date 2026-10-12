@@ -27,7 +27,10 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
+import signal
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +42,8 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.accounts import load_accounts
 from app.browser import open_douyin, open_private_messages
 from app.config import ConfigError, load_settings
+
+LOGGER = logging.getLogger("douyin_sender")
 
 # ── 排除名单 ─────────────────────────────────────────────────────────────────
 # 动态识别到也不续。改 config 里的 targets 没用 —— 每次运行都会被识别结果覆盖，
@@ -58,6 +63,14 @@ SCAN_LOG_NAME = "spark_scan.log"
 DEFAULT_TASK_ID = "daily-streak"
 # 列表渲染等待。
 LIST_SETTLE_MS = 2_500
+
+# 浏览器动作的兜底上界（秒）。没有上界时，一次偶发挂起会让 systemd 在 20min 砍掉整个
+# tick，连补跑窗口一起吞掉（2026-09-27 三连挂就是这么丢掉 account2 的）；有上界则降级
+# 成「本账号失败」，同一 tick 的后续账号照跑。
+# 健康耗时：昵称检查 ~20-90s、识别 ~75s、一次发送 100-450s（18 人实测 442s）。
+NICKNAME_TIMEOUT_SECONDS = 120
+SCAN_TIMEOUT_SECONDS = 240
+SEND_TIMEOUT_SECONDS = 900
 
 
 def _load_fetch_chats():
@@ -218,6 +231,105 @@ async def _own_nickname(state_path: Path) -> str | None:
         return None
 
 
+# ── 单账号 worker 子进程 ─────────────────────────────────────────────────────
+# 隔离层：每个账号的浏览器动作都在自己的进程里跑，超时可以 kill 整个进程组。
+# 为什么不用 asyncio.wait_for：Python 3.9 下它会等被取消的任务真正结束，卡在
+# 不可取消的 await 上一样挂住（09-29 线上 900s 超时后任务仍在跑，见
+# evidence/production-20260930.md）。
+
+
+def _worker_command(action: str, account_id: str, extra: list[str] | None = None) -> list[str]:
+    return [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "account_worker.py"),
+        action,
+        "--account",
+        account_id,
+        *(extra or []),
+    ]
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """超时后连子孙一起杀（Chromium 是 worker 的子进程）。"""
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _run_worker(
+    action: str,
+    account_id: str,
+    timeout: float,
+    extra: list[str] | None = None,
+) -> tuple[int, str, str]:
+    """跑一次 worker，返回 (退出码, stdout, stderr)；超时抛 TimeoutError。"""
+    proc = subprocess.Popen(
+        _worker_command(action, account_id, extra),
+        cwd=str(PROJECT_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(os.name == "posix"),
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=30)
+        except Exception:
+            pass
+        raise TimeoutError(f"{action} 超过 {timeout:.0f}s 未完成（已 kill 进程组）") from None
+    return proc.returncode, out or "", err or ""
+
+
+def _parse_worker_json(stdout: str, label: str) -> dict:
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{label}不是有效 JSON: {stdout.strip()[:200]}") from exc
+    if not isinstance(payload, dict):
+        raise ConfigError(f"{label}必须是 JSON 对象")
+    return payload
+
+
+def _worker_error_message(stdout: str, stderr: str) -> str:
+    """取 worker 最后一行非空输出作为人话错误（优先 stderr）。"""
+    for text in (stderr, stdout):
+        lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+        if lines:
+            return lines[-1][:300]
+    return "无输出"
+
+
+async def _worker_nickname(account) -> str | None:
+    """读账号昵称（独立子进程）。读不到返回 None —— 原有 fail-open 语义不变。"""
+    try:
+        code, out, err = await asyncio.to_thread(
+            _run_worker, "nickname", account.id, NICKNAME_TIMEOUT_SECONDS
+        )
+    except TimeoutError as exc:
+        print(f"账号 {account.id}: 昵称检查失败（{exc}），跳过该检查。", file=sys.stderr)
+        return None
+    if code != 0:
+        print(f"账号 {account.id}: 昵称检查失败（{_worker_error_message(out, err)}），跳过该检查。", file=sys.stderr)
+        return None
+    try:
+        payload = _parse_worker_json(out, "昵称结果")
+    except ConfigError:
+        return None
+    name = payload.get("name")
+    return name if isinstance(name, str) and name.strip() else None
+
 async def check_accounts_distinct(accounts) -> str | None:
     """账号级检查：真正读昵称，发现同一账号被登录两次就返回错误说明。
 
@@ -229,7 +341,7 @@ async def check_accounts_distinct(accounts) -> str | None:
         state = PROJECT_ROOT / "storage_state" / f"{account.id}.json"
         if not state.is_file():
             continue
-        name = await _own_nickname(state)
+        name = await _worker_nickname(account)
         if not name:
             continue
         if name in seen:
@@ -272,45 +384,88 @@ def write_task_config(task_path: Path, friends: list[str]) -> None:
 
 async def scan_account(account) -> tuple[list[str], list[str]]:
     """返回 (火花好友名单, 日志行)。抓取失败抛异常，由调用方按「宁漏勿错」处理。"""
-    import os
-
-    from dotenv import load_dotenv
+    from app.account_runner import account_env
 
     env_path = PROJECT_ROOT / account.env_file
     if not env_path.is_file():
         raise ConfigError(f"账号 {account.id} 的环境文件不存在: {env_path}")
-    load_dotenv(dotenv_path=env_path, override=True)
 
-    settings = load_settings(env_path)
-    fetch_chats = _load_fetch_chats()
+    # 按账号临时应用 env，结束后完整还原。此前用 load_dotenv(override=True) 直接改进程
+    # 环境，account1 的 EXCLUDED_FRIENDS / TASK_CONFIG / ARTIFACTS_DIR 会泄漏给后面的账号
+    # （2026-09-30 实测：account2 会把 account1 排除的人一起排除掉）。
+    with account_env(env_path, defaults={"ARTIFACTS_DIR": f"artifacts/{account.id}"}):
+        settings = load_settings(None)
+        fetch_chats = _load_fetch_chats()
 
-    async with open_douyin(settings) as session:
-        page = session.page
-        await open_private_messages(page)
-        await page.wait_for_timeout(LIST_SETTLE_MS)
-        chats = await fetch_chats(page)
+        async with open_douyin(settings) as session:
+            page = session.page
+            await open_private_messages(page)
+            await page.wait_for_timeout(LIST_SETTLE_MS)
+            chats = await fetch_chats(page)
 
-    if not chats:
-        raise ConfigError(f"账号 {account.id}: 聊天列表为空，可能是登录失效或页面改版")
+        if not chats:
+            raise ConfigError(f"账号 {account.id}: 聊天列表为空，可能是登录失效或页面改版")
 
-    friends: list[str] = []
-    logs: list[str] = [f"[{account.id}] 抓取到 {len(chats)} 个会话"]
-    # 环境变量只读一次，别放进循环里逐行重复读。
-    exclusions = excluded_friends()
-    for chat in chats:
-        name = chat["name"]
-        is_spark, reason = classify_chat(chat)
-        if not is_spark:
-            continue
-        if name in exclusions:
-            logs.append(f"[{account.id}] 排除 {name}（EXCLUDED_FRIENDS）：{reason}")
-            continue
-        friends.append(name)
-        logs.append(f"[{account.id}] 续火 {name}：{reason}")
+        friends: list[str] = []
+        logs: list[str] = [f"[{account.id}] 抓取到 {len(chats)} 个会话"]
+        # 环境变量只读一次，别放进循环里逐行重复读。
+        exclusions = excluded_friends()
+        reported_conflicts: set[str] = set()
+        for chat in chats:
+            name = chat["name"]
+            # 同名不同会话：发送阶段按昵称定位，静默丢一个 = 对方永远收不到。
+            # 本次保持 first-wins（绝不双发），但必须留下可查的告警。
+            if chat.get("duplicate_name") and name not in reported_conflicts:
+                reported_conflicts.add(name)
+                logs.append(
+                    f"[{account.id}] [同名冲突] {name} 有多个同名会话，本次只对第一个续火，"
+                    "另一个可能漏发，请人工确认"
+                )
+            is_spark, reason = classify_chat(chat)
+            if not is_spark:
+                continue
+            if name in exclusions:
+                logs.append(f"[{account.id}] 排除 {name}（EXCLUDED_FRIENDS）：{reason}")
+                continue
+            if name in friends:
+                continue
+            friends.append(name)
+            logs.append(f"[{account.id}] 续火 {name}：{reason}")
 
-    if not friends:
-        raise ConfigError(f"账号 {account.id}: 识别到 0 个火花好友，保留旧名单并中止")
+        if not friends:
+            raise ConfigError(f"账号 {account.id}: 识别到 0 个火花好友，保留旧名单并中止")
     return friends, logs
+
+
+async def _scan_account_bounded(account) -> tuple[list[str], list[str]]:
+    """识别阶段的真上界：独立子进程 + 超时 kill 进程组，超时后重试一次。
+
+    线上实测（2026-09-28/29）：21:00 的第一轮扫描经常整轮超时，而紧随其后的新
+    浏览器只要 33s —— 超时先把挂住的进程组杀干净，再换一个进程重试，比把整个
+    tick 让给下一个小时划算。
+    """
+    try:
+        code, out, err = await asyncio.to_thread(
+            _run_worker, "scan", account.id, SCAN_TIMEOUT_SECONDS
+        )
+    except TimeoutError:
+        LOGGER.warning(
+            "账号 %s: 识别阶段超过 %ss（已 kill 进程组），重试一次",
+            account.id,
+            SCAN_TIMEOUT_SECONDS,
+        )
+        try:
+            code, out, err = await asyncio.to_thread(
+                _run_worker, "scan", account.id, SCAN_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            raise ConfigError(
+                f"识别阶段两次都超过 {SCAN_TIMEOUT_SECONDS}s（已 kill 进程组），本账号跳过"
+            ) from None
+    if code != 0:
+        raise ConfigError(f"识别失败（exit={code}）：{_worker_error_message(out, err)}")
+    payload = _parse_worker_json(out, "识别结果")
+    return list(payload.get("friends") or []), list(payload.get("logs") or [])
 
 
 
@@ -355,15 +510,17 @@ def account_run_pending(account) -> bool:
         return True
 
 
-def all_accounts_done(accounts) -> bool:
-    """所有账号当天都已完成 —— 补跑时直接退出，一个浏览器都不开。"""
-    return all(not account_run_pending(account) for account in accounts)
-
 async def amain(dry_run: bool) -> int:
     # 运行标记：必须写在**任何浏览器动作之前**，且必须写。
     # 面板靠它区分「卡在浏览器启动」与「这一时刻根本没触发」—— 两者在日志里
     # 都是零记录，只靠后面的识别行无法分辨（2026-09-20 21:00 那次就是卡死）。
     _append_scan_log([f"[run] 开始（pid={os.getpid()}，dry_run={dry_run}）"])
+
+    # 父进程自己的日志（artifacts/run.log）。识别/调度阶段的异常文本可能含好友真名，
+    # 统一走 LOGGER；发送阶段进入账号后会用该账号的 aliases 重新配置。
+    from app.main import _configure_logging
+
+    _configure_logging(Path("artifacts"), label="spark", reset=True)
 
     accounts = load_accounts()
     if accounts is None:
@@ -373,14 +530,31 @@ async def amain(dry_run: bool) -> int:
         print("没有启用任何账号，本次任务跳过")
         return 0
 
-    # 补跑早退：当天已全部完成时直接退出，不开任何浏览器。
+    # 补跑早退：当天已完成的账号逐个跳过，一个浏览器都不开。
     # 放在登录态检查之前，因为那道检查本身就要开浏览器读昵称，比早退贵得多。
-    # dry-run 不早退 —— 用户显式要诊断时应该拿到完整输出。
-    if not dry_run and all_accounts_done(accounts):
-        line = f"[跳过] 当天目标已全部处理完成，不开浏览器。"
-        _append_scan_log([line])
-        print(line)
-        return 0
+    # 必须**按账号**而不是「全部完成才早退」：2026-09-27 的教训是 account1 21:00
+    # 就跑完了，22:00 的补跑仍把它送进发送流程，它的浏览器一挂，account2 的补跑窗口
+    # 就没了。dry-run 不早退 —— 用户显式要诊断时应该拿到完整输出。
+    if not dry_run:
+        pending = []
+        skipped_ids: list[str] = []
+        for account in accounts:
+            if account_run_pending(account):
+                pending.append(account)
+            else:
+                skipped_ids.append(account.id)
+        if not pending:
+            line = f"[跳过] 当天目标已全部处理完成，不开浏览器。"
+            _append_scan_log([line])
+            print(line)
+            return 0
+        if skipped_ids:
+            # 刻意不用 [跳过] 前缀：面板按它判定「整个 tick 早退」，
+            # 而这行只表示单个账号被跳过，本 tick 还要跑其它账号。
+            line = f"[跳过账号] {'、'.join(skipped_ids)} 当天已完成，本次不跑。"
+            _append_scan_log([line])
+            print(line)
+        accounts = pending
 
     # 发送前的两道登录态检查。都只在真的可能要发送时才有意义，
     # 所以放在 dry-run 也照跑——dry-run 正是用来提前暴露这个问题的。
@@ -400,12 +574,12 @@ async def amain(dry_run: bool) -> int:
     planned: list[tuple[object, list[str]]] = []
     for account in accounts:
         try:
-            friends, logs = await scan_account(account)
+            friends, logs = await _scan_account_bounded(account)
         except Exception as exc:
             # 单个账号失败（登录失效、环境文件缺失、页面改版…）只隔离该账号，
             # 不拖垮其它账号——否则 account1 没扫码会让 account2 永远不发。
             all_logs.append(f"[{account.id}] 识别失败，本账号跳过：{exc}")
-            print(f"账号 {account.id} 识别失败，跳过该账号：{exc}", file=sys.stderr)
+            LOGGER.warning("账号 %s 识别失败，跳过该账号：%s", account.id, exc)
             continue
         all_logs.extend(logs)
         all_logs.append(
@@ -435,29 +609,37 @@ async def amain(dry_run: bool) -> int:
 
 
 async def _send_accounts(accounts, dry_run: bool = False) -> int:
-    """按账号串行发送。复用上游的 account_env / run_lock / run 原语，
-    但只遍历本脚本筛过的账号，从而跳过识别失败的账号。"""
-    from app.account_runner import account_env
-    from app.config import load_settings
-    from app.history import run_lock
-    from app.main import _configure_logging, run
+    """按账号串行发送（每账号一个独立子进程，超时 kill 进程组）。
+
+    只遍历本脚本筛过的账号，从而跳过识别失败的账号；子进程内部复用上游的
+    account_env / run_lock / run 原语，退出码语义与原来的 code 一致。
+    """
+    from app.main import _configure_logging
 
     summary: list[tuple[str, str]] = []
+    extra = ["--dry-run"] if dry_run else []
     for account in accounts:
+        # 父进程自己的告警落到该账号的 run.log（子进程会往同一个文件追加）。
         _configure_logging(Path("artifacts") / account.id, label=account.id, reset=True)
         try:
-            with account_env(
-                PROJECT_ROOT / account.env_file,
-                defaults={"ARTIFACTS_DIR": f"artifacts/{account.id}"},
-            ):
-                settings = load_settings(None)
-                _configure_logging(settings.artifacts_dir, label=account.id, reset=True)
-                with run_lock(settings.artifacts_dir / "run.lock"):
-                    code = await run(dry_run=dry_run)
-            summary.append((account.id, "success" if code == 0 else "failed"))
+            code, out, err = await asyncio.to_thread(
+                _run_worker, "send", account.id, SEND_TIMEOUT_SECONDS, extra
+            )
+            if code == 0:
+                summary.append((account.id, "success"))
+            else:
+                summary.append((account.id, "failed"))
+                # 不把子进程 stderr 原文抄进父进程日志：那是脱敏前的文本，可能带好友真名。
+                # 失败原因看 artifacts/<id>/run.log（子进程写、带别名脱敏）或 journald。
+                LOGGER.warning(
+                    "账号 %s 发送失败（exit=%s），原因见 artifacts/%s/run.log",
+                    account.id,
+                    code,
+                    account.id,
+                )
         except Exception as exc:
             summary.append((account.id, "failed"))
-            print(f"账号 {account.id} 发送失败：{exc}", file=sys.stderr)
+            LOGGER.warning("账号 %s 发送失败：%s", account.id, exc)
 
     for account_id, status in summary:
         print(f"[{account_id}] {status}")

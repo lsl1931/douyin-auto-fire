@@ -79,3 +79,17 @@ def test_run_lock_does_not_remove_foreign_lock(tmp_path: Path) -> None:
 
     assert path.exists()
     assert path.read_text(encoding="ascii") == "999998"
+
+def test_release_removes_placeholder(tmp_path: Path) -> None:
+    """确定没发出时释放占位：当天后续 tick 会重新尝试（K1/A，D1）。"""
+    path = tmp_path / "history.json"
+    history = History(path)
+    key = history.key("task", history.run_date("Asia/Shanghai"), "好友A", "0-abc")
+
+    history.reserve(key)
+    assert History(path).contains(key)
+
+    history.release(key)
+
+    assert not History(path).contains(key)
+    history.release(key)  # 再释放一次是 no-op（幂等）

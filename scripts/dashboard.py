@@ -132,17 +132,38 @@ def parse_oncalendar_hours(text: str, fallback: tuple[int, ...] = DEFAULT_TICK_H
     return fallback
 
 
-def classify_tick(events: dict[str, int] | None, hour: int, now_hour: int) -> tuple[str, str]:
+def classify_tick(
+    events: dict[str, int] | None,
+    hour: int,
+    now_hour: int,
+    evidence: dict[str, int] | None = None,
+) -> tuple[str, str]:
     """单个 tick 的状态 -> (状态码, 人话)。
 
-    状态码：skipped / sent / stuck / pending / not_fired
+    状态码：skipped / sent / partial / failed / unsent / stuck / pending / not_fired
+
+    evidence 是该小时的真实发送证据（来自 history.json）：
+    ``{"success": n, "failed": n, "unknown": n}``。scan log 里有识别行只能说明
+    "扫描完成"，说明不了"已发送" —— 旧实现把识别行直接判成已发送，会出现
+    tick 绿色、账号卡却"今日未跑"的自相矛盾（D4，2026-09-30）。
     """
     if events is None:
         return ("pending", "未到点") if hour > now_hour else ("not_fired", "未触发")
     if events.get("skip"):
         return "skipped", "早退跳过（当天已完成）"
+    counts = evidence or {}
+    success = int(counts.get("success", 0))
+    failed = int(counts.get("failed", 0))
+    unknown = int(counts.get("unknown", 0))
+    if failed or unknown:
+        if success:
+            return "partial", f"部分成功（成功 {success} / 失败 {failed} / 待确认 {unknown}）"
+        return "failed", f"失败（失败 {failed} / 待确认 {unknown}）"
+    if success:
+        return "sent", f"已发送（{success} 条）"
     if events.get("recognized"):
-        return "sent", "已发送"
+        # 扫到了人，但当天 history 里没有任何发送记录：发送阶段没跑或全灭。
+        return "unsent", "已扫描，但无发送记录"
     if events.get("run"):
         # 打了运行标记却没有任何后续行 —— 正是「卡在浏览器启动」的特征。
         return "stuck", "卡死（已触发但无任何记录）"
@@ -201,16 +222,67 @@ def read_schedule(timer: str = "douyin-spark.timer") -> dict:
     }
 
 
+def hour_evidence(history: dict, day: str | None = None) -> dict[int, dict[str, int]]:
+    """history.json -> {小时: {success/failed/unknown: 条数}}（Asia/Shanghai）。
+
+    复用 parse_history_key 解析键，避免两处各自理解 key 格式；时间戳缺省或
+    解析失败的历史条目**不计入证据**（宁可显示「无发送记录」，也不假绿）。
+    """
+    tz = ZoneInfo(SPARK_TZ)
+    buckets: dict[int, dict[str, int]] = {}
+    for key, value in (history or {}).items():
+        parsed = parse_history_key(key)
+        if parsed is None:
+            continue
+        if day is not None and parsed[0] != day:
+            continue
+        if not isinstance(value, dict):
+            continue
+        status = value.get("status") if value.get("status") in ("success", "failed", "unknown") else "unknown"
+        stamp = value.get("finished_at") or value.get("started_at")
+        if not isinstance(stamp, str) or not stamp:
+            continue
+        try:
+            parsed_time = datetime.fromisoformat(stamp).astimezone(tz)
+        except ValueError:
+            continue
+        bucket = buckets.setdefault(parsed_time.hour, {"success": 0, "failed": 0, "unknown": 0})
+        bucket[status] += 1
+    return buckets
+
+
+def read_today_evidence(root: Path, today: str) -> dict[int, dict[str, int]]:
+    """当天所有启用账号的逐小时发送证据（合并）。读不到就返回空（不假绿）。"""
+    merged: dict[int, dict[str, int]] = {}
+    try:
+        accounts = read_accounts(root)
+    except Exception:
+        return merged
+    for account in accounts:
+        account_id = str(account.get("id") or "").strip()
+        if not account_id:
+            continue
+        try:
+            history = read_json(root / "artifacts" / account_id / "history.json")
+        except Exception:
+            continue
+        for hour, counts in hour_evidence(history, today).items():
+            bucket = merged.setdefault(hour, {"success": 0, "failed": 0, "unknown": 0})
+            for name in bucket:
+                bucket[name] += int(counts.get(name, 0))
+    return merged
+
 def build_ticks(root: Path, schedule: dict, now: datetime) -> list[dict]:
     """当天每个 tick 的状态。数据源：scan log 分桶 + 当前小时。"""
     lines = tail_lines(root / "artifacts" / "spark_scan.log", SCAN_LOG_SCAN)
     events = parse_scan_events(lines)
     today = now.date().isoformat()
     now_hour = now.hour
+    evidence = read_today_evidence(root, today)
     ticks: list[dict] = []
     for hour in schedule["hours"]:
         bucket_key = f"{today}T{hour:02d}"
-        code, text = classify_tick(events.get(bucket_key), hour, now_hour)
+        code, text = classify_tick(events.get(bucket_key), hour, now_hour, evidence.get(hour))
         ticks.append({"hour": hour, "label": f"{hour:02d}:00", "state": code, "text": text})
     return ticks
 
@@ -464,6 +536,9 @@ CSS += """
 TICK_STYLE = {
     "skipped": ("d-gray", "b-gray", "跳过"),
     "sent": ("d-green", "b-green", "已发送"),
+    "partial": ("d-orange", "b-orange", "部分成功"),
+    "failed": ("d-red", "b-red", "失败"),
+    "unsent": ("d-orange", "b-orange", "无发送记录"),
     "stuck": ("d-red", "b-red", "卡死"),
     "pending": ("d-blue", "b-blue", "等待"),
     "not_fired": ("d-orange", "b-orange", "未触发"),
@@ -643,7 +718,7 @@ def render_html(status: dict, nonce: str = "", flash: tuple[str, str] | None = N
         f'<p class=lead>{_esc(status.get("schedule_text", ""))}</p></div>'
         + flash_html
         + '<section><h2>今晚的补跑时刻</h2><div class=ticks>' + "".join(tick_cards) + "</div>"
-        + '<p class=note>三个时刻任一成功即可；当天已完成后，后续时刻会直接跳过（不会重复发送）。</p></section>'
+        + '<p class=note>三个时刻任一成功即可；当天已完成后，后续时刻会直接跳过（不会重复发送）。「已发送」以 history 的真实记录为准 —— 只扫描到人、没有发送记录会显示「无发送记录」。</p></section>'
         + '<section><h2>账号</h2><div class=cards>' + cards + "</div></section>"
         + '<section><h2>添加账号</h2>'
         + '<form class="row" method="post" action="/accounts/add">'
