@@ -23,7 +23,15 @@ ExecStartPre=/bin/mkdir -p /tools/douyin-spark/.runtime/cache /tools/douyin-spar
 ExecStart=/tools/douyin-spark/.venv/bin/python scripts/run_spark.py
 # 兜底清理：service 因任何原因结束时，杀掉仍挂在项目浏览器目录上的 chromium。
 # 精确匹配项目内路径，避免误杀同机 weibo / wb2api 的进程。
-ExecStopPost=/bin/sh -c 'pkill -f "/tools/douyin-spark/.browsers" || true'
+#
+# ⚠️ 2026-10-13 修：原来写的是 pkill -f "/tools/douyin-spark/.browsers"，而 systemd 是用
+# `/bin/sh -c '…'` 内联执行的 —— **这个 sh 自己的命令行里就含那个路径**，于是 pkill 把父
+# shell 一起 TERM 掉，ExecStopPost 变成 code=killed/signal=TERM，单元每次跑完都被标 failed
+# （面板上天天红点）。ExecStart 本身一直是 success，所以这是纯噪声告警，会淹掉真故障。
+# 两处修正：
+#   1) 模式写成 [.]browsers —— 正则仍匹配 ".browsers"，但不再匹配命令行里的 "[.]browsers" 字面量；
+#   2) 前缀 `-` —— 即使清理动作出任何岔子，也不让单元被判失败（清理本就是尽力而为）。
+ExecStopPost=-/bin/sh -c 'pkill -f "/tools/douyin-spark/[.]browsers" || true'
 # 20min 上界（原 45min）：健康的一次实测只要 1~2 分钟，20min 足够；
 # 缩短是为了让 21:00 那次最晚 21:20 死掉，22:00 的补跑才有机会接上。
 # 注意必须 > app/history.py 的 STALE_LOCK_SECONDS 才能避免锁被误抢。
